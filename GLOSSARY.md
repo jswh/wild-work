@@ -78,6 +78,30 @@ ModelScope / ModelScopeAI（魔搭）站内的**积分单位**，官网计费与
   冷却**到期自解**，不靠人工。把「积分耗尽」做成停用就变成真卡死。
 - **与「模型级冷却」不是一回事**：后者只封「账号 × 该模型」，同号其他模型照常参与选号。
 
+## 思考档位（thinking level / reasoning effort）
+
+一个模型「能想多深」的可选档位。这个词涉及**三层，不可混用**，混用会把「上游支持什么」
+和「我们发什么」搅成一句含糊话：
+
+- **客户端档位**：客户端自己的档位词汇。pi 的取值是
+  `off / minimal / low / medium / high / xhigh / max`（`pi-ai` 的 `THINKING_LEVELS`）。
+- **上游线值**：某个渠道真正接受、写在请求体里的字符串。**各渠道不同**：codearts / lingxi 是
+  `low / high / max`，gemini 是 `low / medium / high / tiered`，workbuddy 系是上游目录自己下发的列表，
+  灵犀内部是 `"0" / "1" / "2"`。**线值是渠道私有的**，不是通用枚举。
+- **档位映射**：把客户端档位翻译成上游线值的那张表。**渠道与客户端各有一份实现**
+  （网关 `internal/codearts` 的 `mapEffort`、pi 插件的 `thinkingLevelMap`），因为中间隔着 HTTP，
+  两边不可能共享一份代码；**它们必须语义一致**（现状：`medium→high`、`minimal→low`、`xhigh→max`）。
+
+**不要叫**：「思考强度」——那是另一件事，指 `config.reasoning_efforts`（用户在面板上配置的
+**出站注入**默认档，R63），是「客户端没说话时我们替它填什么」，不是「模型有哪些档」。
+
+- 与「思考开关」（`off`）的关系：关闭思考**不是**档位的一个取值，而是另一个字段
+  （`thinking: {type:"disabled"}`）。codearts 实测有效（`reasoning_tokens` 1 vs 数百），
+  workbuddy 等渠道实测无效 ⇒ `off` 是否可用**按渠道判**，不得全局一刀切。
+- **宣告 vs 映射**：`/v1/models` 的 `reasoning.supported_efforts` 是**上游线值**（R49：只透传声明、
+  未声明就不出现）；`thinkingLevelMap` 是**客户端侧的映射结果**。把映射后的档位写进 `supported_efforts`
+  等于对外撒谎。
+
 ## 不适用（credits_na）
 
 该渠道**没有积分概念**（上游确无余额端点，或凭据本体不是账号）：面板显示「不适用」而不是 0，
