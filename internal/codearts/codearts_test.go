@@ -988,9 +988,10 @@ func TestChatBodyDefaults(t *testing.T) {
 	if _, has := asst["tool_calls"]; has {
 		t.Error("孤儿 tool_calls 必须剔除")
 	}
-	// reasoning_effort / reasoning 实测无效 ⇒ 剥离。
+	// 客户端没带 reasoning_effort ⇒ 出站不得凭空出现（不再无条件下发）。
+	// 带了则归一后转发，见 TestChatBodyNormalizesReasoningEffort。
 	if _, has := obj["reasoning_effort"]; has {
-		t.Error("reasoning_effort 必须剥离")
+		t.Error("无入站 effort 时 reasoning_effort 不得出现")
 	}
 }
 
@@ -1056,20 +1057,40 @@ func TestChatBodyNormalizesDeveloperRole(t *testing.T) {
 	}
 }
 
-// TestChatBodyStripsIneffectiveReasoning reasoning/reasoning_effort 剥离但保留 reasoning_summary。
-func TestChatBodyStripsIneffectiveReasoning(t *testing.T) {
+// TestChatBodyNormalizesReasoningEffort reasoning_effort 归一后转发（2026-12-05 推翻旧「无效」结论），
+// reasoning 对象仍剥离，reasoning_summary 保留。
+func TestChatBodyNormalizesReasoningEffort(t *testing.T) {
 	in := `{"model":"GLM-5.2","reasoning_effort":"high","reasoning":{"effort":"low"},"reasoning_summary":"auto","messages":[{"role":"user","content":"x"}]}`
 	out, _ := buildChatBody([]byte(in), "GLM-5.2", "")
 	var obj map[string]any
 	_ = json.Unmarshal(out, &obj)
-	if _, has := obj["reasoning_effort"]; has {
-		t.Error("reasoning_effort 必须剥离")
+	if got := obj["reasoning_effort"]; got != "high" {
+		t.Errorf("reasoning_effort = %v, want high（归一后保留）", got)
 	}
 	if _, has := obj["reasoning"]; has {
-		t.Error("reasoning 必须剥离")
+		t.Error("reasoning 对象必须剥离（语义已折叠为 reasoning_effort，D2）")
 	}
 	if obj["reasoning_summary"] != "auto" {
 		t.Error("reasoning_summary 必须保留")
+	}
+
+	// medium 必须升档到 high；未知值必须整键删掉（不是下发空串）。
+	for _, tc := range []struct{ in, want string }{
+		{"medium", "high"}, {"minimal", "low"}, {"xhigh", "max"}, {"turbo", ""}, {"off", ""}, {"none", ""},
+	} {
+		body := `{"model":"GLM-5.2","reasoning_effort":"` + tc.in + `","messages":[{"role":"user","content":"x"}]}`
+		b, _ := buildChatBody([]byte(body), "GLM-5.2", "")
+		var o map[string]any
+		_ = json.Unmarshal(b, &o)
+		if tc.want == "" {
+			if _, has := o["reasoning_effort"]; has {
+				t.Errorf("%s：无法映射必须删键，实际 %v", tc.in, o["reasoning_effort"])
+			}
+			continue
+		}
+		if got := o["reasoning_effort"]; got != tc.want {
+			t.Errorf("%s → %v, want %s", tc.in, got, tc.want)
+		}
 	}
 }
 

@@ -9,8 +9,11 @@
 //	tool_stream      恒 true（让大工具参数分段流式传输，对齐 IDE）
 //	max_tokens       缺省 65536；>65536 会被压到 65536（实测 131072 触发空流）
 //	thinking         仅当客户端要求「关闭」时下发 {type:'disabled'}（服务端默认开着）；
-//	                 本函数不发明该字段，客户端带什么就发什么
-//	reasoning_effort / reasoning  实测完全无效 ⇒ 剥离（不下发）
+//	                 本函数不发明该字段，客户端带什么就发什么。关闭思考靠它表达，
+//	                 不是靠 effort 的取值（实测有效，胖虎 msg 17509295：reasoning_tokens=1）
+//	reasoning_effort 归一后转发：客户端档位 → 上游线值 low/high/max（见 effort.go 的 mapEffort）；
+//	                 无法映射的一律剔除、走上游默认（2026-12-05 上游实测支持三档，推翻旧「无效」结论）
+//	reasoning        **仍剥离**：gateway 已把 reasoning.effort 折成 reasoning_effort，再转发是重复语义（D2）
 //	tools            仅非 DSML 模式下发
 //	messages         assistant 恒带 reasoning_content（缺失 → 400）；孤儿 tool_call/tool_result
 //	                 必须整对剔除（否则后端对该会话此后每条消息都回 400）；
@@ -104,8 +107,16 @@ func buildChatBody(body []byte, model string, sessionID string) ([]byte, error) 
 		obj["tool_stream"] = true
 	}
 	clampMaxTokens(obj)
-	// 实测完全无效的字段一律不下发（协议 §2.3「思考（推理）控制」）。
-	delete(obj, "reasoning_effort")
+	// 思考档位归一后转发（协议 §2.3「思考（推理）控制」，2026-12-05 起）：
+	// 客户端档位 → 上游线值 low/high/max（见 mapEffort）；off/none/未知/非字符串一律删键、
+	// 走上游默认——「关闭思考」由客户端下发 thinking:{type:"disabled"} 表达，不是 effort 取值。
+	// `reasoning` 对象仍剥离：gateway 已把 reasoning.effort 折成 reasoning_effort（D2），
+	// 再转发一份是重复语义。
+	if ef := mapEffort(stringOf(obj["reasoning_effort"])); ef != "" {
+		obj["reasoning_effort"] = ef
+	} else {
+		delete(obj, "reasoning_effort")
+	}
 	delete(obj, "reasoning")
 
 	if msgs, ok := obj["messages"].([]any); ok {
