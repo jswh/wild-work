@@ -114,6 +114,15 @@ func modelSupportsImages(id string, fromStatic bool) bool {
 // 而 GET /v1/model/builtin 实测 9 条里 deepseek-v4.1-flash 就在其中，按官方
 // isCurrentModelBenefitType 的语义（builtin 命中恒 false）它根本不该发。故一律以上游目录为准。
 
+// reasoningEfforts codearts 渠道的思考档位（上游线值）。
+//
+// 判据层级（AGENTS §0.1）：**渠道级声明**——实测样本 = `glm-5.3-flash`（owner 2026-12-05 +
+// 胖虎 msg 17509295）；上游目录（`GET /v1/model/builtin`）只回 model_id/model_name，**不下发**任何
+// 档位字段，所以「有哪些档」只能由本仓声明、无法逐模型向上游取证。**未逐模型验证**：16 个模型一律
+// 宣告三档——逐模型建表会把 15 个模型永远显示成「无思考」，等于把「没测」说成「不支持」。
+// `DefaultReasoningEffort` 留空、`CanDisableThinking` 留 nil（上游未声明，不编造，R49）。
+var reasoningEfforts = []string{"low", "high", "max"}
+
 // StaticModels 静态模型表（装配时注入 Runtime.StaticModels；无凭据时面板也有列表）。
 func StaticModels() []provider.ModelInfo { return modelInfos(staticCatalog) }
 
@@ -132,6 +141,8 @@ func modelInfos(entries []modelEntry) []provider.ModelInfo {
 			ContextWindow: e.ContextWindow,
 			// 模态同上：上游不声明，只能靠 R169 实测表 + 静态表标记。
 			SupportsImages: modelSupportsImages(e.ID, e.SupportsImages),
+			// 思考档位：渠道级声明（见 reasoningEfforts 注释）。
+			ReasoningEfforts: reasoningEfforts,
 		})
 	}
 	return out
@@ -338,6 +349,9 @@ func mergeCatalog(dynamic, fallback []modelEntry) []provider.ModelInfo {
 			Name:           firstNonEmpty(e.Name, id),
 			ContextWindow:  e.ContextWindow,
 			SupportsImages: modelSupportsImages(id, e.SupportsImages),
+			// 思考档位：与 modelInfos 同口径（渠道级声明，见 reasoningEfforts）。
+			// 两处都必须填——本函数是**动态目录**（真实走的那条）的构造点，漏填就只有静态表有档位。
+			ReasoningEfforts: reasoningEfforts,
 		})
 	}
 	for _, e := range dynamic {
