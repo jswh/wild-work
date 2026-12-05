@@ -247,3 +247,59 @@ func jsonEqual(a, b any) bool {
 	}
 	return string(ra) == string(rb)
 }
+
+// TestCodeartsAliasInheritsReasoning codearts 主力别名（线上 developer/devops）经 buildModelEntry
+// 复用，必须继承主力模型的 reasoning 元数据：supported_efforts=[low,high,max] + supports_reasoning
+// + supported_parameters 含 reasoning/reasoning_effort。守 R129 的「别名不另写一条构造路径」。
+func TestCodeartsAliasInheritsReasoning(t *testing.T) {
+	rules := []config.ModelFallbackRule{
+		{From: "codearts/glm-5.3-flash", To: []string{"codearts/glm-5.3-flash"}, Name: "developer"},
+	}
+	infos := []provider.ModelInfo{{
+		ID: "glm-5.3-flash", Name: "GLM-5.3-Flash", ContextWindow: 300000,
+		SupportsReasoning: true, ReasoningEfforts: []string{"low", "high", "max"},
+	}}
+	p := pool.New(t.TempDir() + "/state-ct.json")
+	p.Add(&auth.Auth{UID: "ct-uid"})
+	h := NewHandler(Config{
+		Runtimes: map[provider.Kind]*Runtime{
+			provider.CodeArts: {Kind: provider.CodeArts, Pool: p, Upstream: &modelsUpstream{infos: infos}, StaticModels: infos},
+		},
+		APIKey: "k", ModelFallbacks: rules,
+	})
+
+	var alias map[string]any
+	for _, e := range getModels(t, h) {
+		if e["id"] == "developer" {
+			alias = e
+		}
+	}
+	if alias == nil {
+		t.Fatal("别名条目 developer 未出现")
+	}
+	if alias["owned_by"] != "codearts" {
+		t.Errorf("owned_by = %v, want codearts", alias["owned_by"])
+	}
+	if alias["supports_reasoning"] != true {
+		t.Errorf("supports_reasoning = %v, want true", alias["supports_reasoning"])
+	}
+	r, ok := alias["reasoning"].(map[string]any)
+	if !ok {
+		t.Fatalf("别名条目缺少 reasoning 对象: %v", alias["reasoning"])
+	}
+	if !jsonEqual(r["supported_efforts"], []any{"low", "high", "max"}) {
+		t.Errorf("supported_efforts = %v, want [low high max]", r["supported_efforts"])
+	}
+	params, _ := alias["supported_parameters"].([]any)
+	has := func(want string) bool {
+		for _, v := range params {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("reasoning") || !has("reasoning_effort") {
+		t.Errorf("supported_parameters = %v, want 含 reasoning/reasoning_effort", params)
+	}
+}
