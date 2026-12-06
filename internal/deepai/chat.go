@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"time"
 
 	"wild-work/internal/auth"
 	"wild-work/internal/idle"
@@ -50,14 +51,25 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (io.ReadCloser, int, []by
 		return nil, http.StatusForbidden, synthetic, nil
 	}
 
-	rc, status, errBody, err := c.chatOnce(a, prepared, peek.Stream, affinity)
+	// 推理前补签（方案 B）：对齐状态不明（重启/间隔后、从未回传成功）时，先补一次
+	// /theos 拉新 nonce 并让本请求立即回传，首个推理即对齐，不落替身窗口；已对齐或
+	// 静默锁未过则按既有节奏放行。失败不阻断对话（与现状一致）。
+	checkIn, beacon, carry := c.ensureCheckIn(a, time.Now())
+
+	rc, status, errBody, err := c.chatOnce(a, prepared, peek.Stream, affinity, checkIn, beacon)
 	if err != nil {
 		return nil, 0, nil, err
+	}
+	if carry && status == http.StatusForbidden && isCheckInRefused(errBody) {
+		// 本请求回传的 nonce 被上游拒：与 /theos 探测同口径——6h 静默锁，不重复撞。
+		c.lockCheckin(uidOf(a), time.Now(), checkinRefusedLock)
+		c.persistCheckin(a)
+		log.Printf("deepai checkin refused (chat) uid=%s lock=%s", uidOf(a), checkinRefusedLock)
 	}
 	if reason := shapeRejectReason(status, errBody); reason != "" {
 		// 首因必须留痕：否则「第一次被拒过一次」这件事在生产日志里完全不可见。
 		log.Printf("deepai shape fallback uid=%s status=%d reason=%s", uidOf(a), status, reason)
-		rc, status, errBody, err := c.chatOnce(a, reshapeBody(prepared), peek.Stream, affinity)
+		rc, status, errBody, err := c.chatOnce(a, reshapeBody(prepared), peek.Stream, affinity, "", beacon)
 		c.recordOutcome(a, peek.Model, status, errBody)
 		return rc, status, errBody, err
 	}
@@ -90,11 +102,16 @@ func (c *Client) recordOutcome(a *auth.Auth, model string, status int, body []by
 	}
 }
 
-// chatOnce 发一次对话请求（不含任何重试逻辑）。
-func (c *Client) chatOnce(a *auth.Auth, body []byte, stream bool, affinity string) (io.ReadCloser, int, []byte, error) {
+// chatOnce 发一次对话请求（不含任何重试逻辑）。checkIn/beacon 由 ensureCheckIn 给出：
+// 本请求携带签到头时同时带 beacon；重试（shape fallback）不再重复携带已回传的 nonce。
+func (c *Client) chatOnce(a *auth.Auth, body []byte, stream bool, affinity, checkIn, beacon string) (io.ReadCloser, int, []byte, error) {
 	req, err := c.newRequest(context.Background(), http.MethodPost, PathChat, a, body, affinity)
 	if err != nil {
 		return nil, 0, nil, err
+	}
+	req.Header.Set(HeaderBeacon, beacon)
+	if checkIn != "" {
+		req.Header.Set(HeaderCheckIn, checkIn)
 	}
 	req, cancel := idle.WithCancel(req)
 	hc := c.HTTP

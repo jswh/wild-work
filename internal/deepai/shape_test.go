@@ -137,10 +137,22 @@ func TestReshapeBodyBrokenInputUntouched(t *testing.T) {
 	}
 }
 
+// writeTheosOK 给推理前补签（ensureCheckIn 的 /theos 预探测）一个正常应答，不计入
+// 对话请求计数、不进 bodies（那些只统计 chat 请求）。
+func writeTheosOK(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, `{"enabled":true,"balance":"100","check_in":{"nonce":"n-test","seconds":600}}`)
+}
+
 // shapeFallbackServer 构造「第一次 400 形状拒绝、第二次 200」的假上游。
 func shapeFallbackServer(t *testing.T, rejectBody string, secondStatus int, secondBody string, hits *int32, bodies *[]string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == PathTheos {
+			writeTheosOK(w)
+			return
+		}
 		n := atomic.AddInt32(hits, 1)
 		raw, _ := io.ReadAll(r.Body)
 		if bodies != nil {

@@ -1,18 +1,28 @@
 package deepai
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
+
+	"wild-work/internal/auth"
 )
 
-// 签到环（nonce 回传）与额度短路用的**进程内**账号状态。
+// 签到环（nonce 回传）与额度短路用的账号状态。
 //
-// 为什么放内存而不是落盘：这些都是「这次进程还算不算新」的短周期状态——nonce 的有效期是
-// 上游的 check_in.seconds（默认 600s），额度短路的恢复点是最近一次 refresh_at，
-// 重启后从下一轮探测重新学习即可（spec §5/§7.2 明确「重启即丢」）。
-// 落盘反而会引入「重启后带着过期 nonce 打上游」的风险。
+// 状态分两部分：**进程内**的 acctState（本轮会话的环）+ **落盘**的快照（方案 A，2026-12-07：
+// 重启后从 auth 文件恢复，不再「重启即丢」）。落盘的动机来自实测：上游把账号对齐到真模型
+// 的判据按（账号, 机器指纹）记忆，回传 nonce 是建立对齐的动作——进程重启后状态归零时，
+// 要等下一轮 10 分钟的余额探测才补得回回传，窗口内的推理全部落到慢的替身分支；被拒时
+// （check_in_refused，当日重启签到预算耗尽）甚至会整段时间停在替身。落盘后：重启不重置环、
+// 不重复烧当日预算，首个请求即可按原节奏继续签到。
+//
+// 落盘的安全边界：nonce 带 TTL 校验——快照里的 nonce 只有在其下发周期内才恢复使用，
+// 过期的直接丢弃走新一轮（不带过期 nonce 打上游，避免把过期 nonce 撞成 check_in_refused）。
 
 const (
 	// checkinMinInterval 两次回传的最小间隔：上游要求 seconds/2，这里再多一道 30s 兜底
@@ -20,8 +30,11 @@ const (
 	checkinMinInterval = 30 * time.Second
 	// checkinRefusedLock 命中 `check_in_refused` 后的静默锁时长（spec §7.2）。
 	checkinRefusedLock = 6 * time.Hour
-	// checkinDefaultSeconds 上游没下发 seconds 时的节流口径（与参考实现的 600s 一致）。
+	// 检查默认周期（上游没下发时）与推理前补签的时间预算。
 	checkinDefaultSeconds = 600
+	// checkinHotPathBudget 推理前补签（ensureCheckIn）的 /theos 时间预算。
+	// 有这道闸：重启/间隔后首条对话最多等这么久就对齐，不拖到余额探测的 120s 总超时。
+	checkinHotPathBudget = 10 * time.Second
 )
 
 // acctState 单账号的签到 / 余额 / 转发状态（零值即「什么都没学到」）。
@@ -37,6 +50,15 @@ type acctState struct {
 	hasRemain    bool
 }
 
+// ttlOf 该账号的签到回传周期（上游没下发 seconds 时按默认 600s）。
+func ttlOf(st *acctState) time.Duration {
+	ttl := time.Duration(st.seconds) * time.Second
+	if ttl <= 0 {
+		ttl = checkinDefaultSeconds * time.Second
+	}
+	return ttl
+}
+
 // checkinDue 判断此刻是否该回传 nonce（纯读，调用方持锁）。
 //
 // 三条与桌面端一致的规则：静默锁未过 ⇒ 不签；回传成功未满 seconds/2 ⇒ 不签；
@@ -49,11 +71,7 @@ func (st *acctState) checkinDue(now time.Time) bool {
 		return false
 	}
 	if !st.ackedAt.IsZero() {
-		ttl := time.Duration(st.seconds) * time.Second
-		if ttl <= 0 {
-			ttl = checkinDefaultSeconds * time.Second
-		}
-		if now.Sub(st.ackedAt) < ttl/2 {
+		if now.Sub(st.ackedAt) < ttlOf(st)/2 {
 			return false
 		}
 	}
@@ -69,12 +87,8 @@ func (st *acctState) checkinDue(now time.Time) bool {
 // 窗口取 seconds（默认 600s）——超过一个签到周期没转发就连它也算「闲置」，这是如实的。
 // beaconLocked 组装 beacon 头（调用方持 states.mu；c.started 创建后只读，无需再取锁）。
 func (c *Client) beaconLocked(st *acctState, now time.Time) string {
-	ttl := time.Duration(st.seconds) * time.Second
-	if ttl <= 0 {
-		ttl = checkinDefaultSeconds * time.Second
-	}
 	pi := 0
-	if !st.lastRelay.IsZero() && now.Sub(st.lastRelay) < ttl {
+	if !st.lastRelay.IsZero() && now.Sub(st.lastRelay) < ttlOf(st) {
 		pi = 1
 	}
 	up := int64(now.Sub(c.started).Seconds())
@@ -194,8 +208,158 @@ func isCheckInRefused(body []byte) bool {
 
 // states 是 Client 上的账号状态表（惰性初始化，零值可用）。
 type states struct {
-	mu sync.Mutex
-	m  map[string]*acctState
+	mu       sync.Mutex
+	m        map[string]*acctState
+	restored map[string]bool // 已从落盘快照恢复过的账号（惰性恢复，见 ensureRestored）
+}
+
+// checkinExtraKey 签到快照在 auth.Auth.Extra 里的键。旧凭证无此键 ⇒ 等同「重启即丢」。
+const checkinExtraKey = "deepai.checkin"
+
+// checkinSnapshot 落盘的签到状态。时间用 RFC3339 字符串（零值写空串）。
+type checkinSnapshot struct {
+	Nonce        string `json:"nonce,omitempty"`
+	Seconds      int    `json:"seconds,omitempty"`
+	AttemptAt    string `json:"attempt_at,omitempty"`
+	AckedAt      string `json:"acked_at,omitempty"`
+	RefusedUntil string `json:"refused_until,omitempty"`
+}
+
+// checkinBudgetCtx 推理前补签的 10s 预算上下文（独立于请求上下文：补签失败/超时不拖死对话）。
+func checkinBudgetCtx() context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), checkinHotPathBudget)
+	_ = cancel // http.Client 在请求结束后释放；超时触发时依赖 ctx 的 deadline 生效
+	return ctx
+}
+
+func fmtTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func parseTime(s string) time.Time {
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(s))
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// restoreCheckinLocked 把快照写回 acctState（调用方持 states.mu）。nonce 仅在
+// 其下发周期内恢复（attemptAt + seconds）；过期或周期未知一律丢弃，走下轮新拉。
+func restoreCheckinLocked(st *acctState, s checkinSnapshot, now time.Time) {
+	st.seconds = s.Seconds
+	st.attemptAt = parseTime(s.AttemptAt)
+	st.ackedAt = parseTime(s.AckedAt)
+	st.refusedUntil = parseTime(s.RefusedUntil)
+	if s.Nonce == "" || s.Seconds <= 0 || st.attemptAt.IsZero() {
+		return // 没 nonce / 周期未知 ⇒ 不恢复 nonce（宁多一轮，不撞过期）
+	}
+	if now.Sub(st.attemptAt) < time.Duration(s.Seconds)*time.Second {
+		st.nonce = s.Nonce
+	}
+}
+
+// ensureRestored 惰性把该账号的落盘签到快照读回内存（每个账号首次触达时一次）。
+func (c *Client) ensureRestored(a *auth.Auth) {
+	if a == nil {
+		return
+	}
+	uid := uidOf(a)
+	if uid == "" {
+		return
+	}
+	c.states.mu.Lock()
+	defer c.states.mu.Unlock()
+	if c.states.restored == nil {
+		c.states.restored = make(map[string]bool)
+	}
+	if c.states.restored[uid] {
+		return
+	}
+	c.states.restored[uid] = true
+	raw := strings.TrimSpace(a.Extra[checkinExtraKey])
+	if raw == "" {
+		return
+	}
+	var s checkinSnapshot
+	if json.Unmarshal([]byte(raw), &s) != nil {
+		return
+	}
+	restoreCheckinLocked(c.stateLocked(uid), s, time.Now())
+}
+
+// persistCheckin 把当前账号的签到环写回落盘（auth 文件）。失败只记日志不阻断（
+// 内存已更新，本次可用；下次启动会重新学）。日志只打 uid（零凭据红线）。
+func (c *Client) persistCheckin(a *auth.Auth) {
+	if a == nil {
+		return
+	}
+	uid := uidOf(a)
+	st := c.stateOf(uid)
+	c.states.mu.Lock()
+	s := checkinSnapshot{
+		Nonce:        st.nonce,
+		Seconds:      st.seconds,
+		AttemptAt:    fmtTime(st.attemptAt),
+		AckedAt:      fmtTime(st.ackedAt),
+		RefusedUntil: fmtTime(st.refusedUntil),
+	}
+	c.states.mu.Unlock()
+	b, err := json.Marshal(s)
+	if err != nil {
+		return
+	}
+	a.Lock()
+	if a.Extra == nil {
+		a.Extra = make(map[string]string)
+	}
+	a.Extra[checkinExtraKey] = string(b)
+	a.Unlock()
+	if err := a.SaveAtomic(); err != nil {
+		log.Printf("deepai 签到状态落盘失败（本次仍可用）uid=%s err=%v", uid, err)
+	}
+}
+
+// ensureCheckIn 在推理请求之前保证签到环就绪（方案 B，对齐参考实现的推理前补签）。
+//
+// 返回 (可回传的 nonce, beacon 头值, 本请求是否回传)。三种情形：
+//   - 静默锁未过 / 刚回传成功（ackedAt 在 seconds/2 内）⇒ 按既有节奏放行（可能因 due 回传）；
+//   - 对齐状态不明（从未回传成功，或已过半个周期）⇒ 先打一次 /theos 拉新 nonce，并把本轮
+//     attemptAt 让出来，让**本请求**立即回传它——重启/间隔后的首个推理即对齐，不落替身窗口；
+//   - 拉取失败（网络/5xx）⇒ 记日志，本请求不带签到头（与现状一致，不阻断对话）。
+func (c *Client) ensureCheckIn(a *auth.Auth, now time.Time) (string, string, bool) {
+	uid := uidOf(a)
+	st := c.stateOf(uid)
+	c.states.mu.Lock()
+	locked := !st.refusedUntil.IsZero() && now.Before(st.refusedUntil)
+	fresh := !st.ackedAt.IsZero() && now.Sub(st.ackedAt) < ttlOf(st)/2
+	c.states.mu.Unlock()
+	if locked || fresh {
+		return c.beginCheckin(uid, now)
+	}
+	if _, err := c.probeTheosCtx(checkinBudgetCtx(), a); err != nil {
+		log.Printf("deepai 推理前补签失败（本次不带签到头）uid=%s err=%v", uid, err)
+		c.states.mu.Lock()
+		beacon := c.beaconLocked(c.stateLocked(uid), now)
+		c.states.mu.Unlock()
+		return "", beacon, false
+	}
+	// 让本请求立即回传刚拉到的 nonce：拉取不算「回传尝试」，清掉 30s 兜底间隔。
+	c.states.mu.Lock()
+	st.attemptAt = time.Time{}
+	c.states.mu.Unlock()
+	nonce, beacon, due := c.beginCheckin(uid, now)
+	if due {
+		// 回传即签到：先记成功时刻（本次请求把 nonce 交给上游），再用 seconds/2 节流。
+		c.states.mu.Lock()
+		st.ackedAt = now
+		c.states.mu.Unlock()
+		c.persistCheckin(a)
+	}
+	return nonce, beacon, due
 }
 
 // isTheosExhausted 判断 403 体是不是「计量模型额度耗尽」（theos_exhausted / network_bound）。

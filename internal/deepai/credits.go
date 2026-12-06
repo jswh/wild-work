@@ -93,11 +93,18 @@ func (c *Client) UserResourceDetail(a *auth.Auth) (int64, []provider.ResourceIte
 //     不清快照）——签到被拒不代表余额读不出来，把它升级成「待刷新」是噪音；
 //   - 其它失败（网络 / 5xx / 401 / 解析失败）⇒ 原样返回错误，上层标记「待刷新」并保留旧快照。
 func (c *Client) probeTheos(a *auth.Auth) (theosInfo, error) {
+	return c.probeTheosCtx(context.Background(), a)
+}
+
+// probeTheosCtx 同 probeTheos，但用调用方的 ctx（推理前补签时用 10s 预算，
+// 避免把一次余额探测的 120s 总超时压到首个对话请求前）。
+func (c *Client) probeTheosCtx(ctx context.Context, a *auth.Auth) (theosInfo, error) {
+	c.ensureRestored(a)
 	uid := uidOf(a)
 	now := time.Now()
 	nonce, beacon, due := c.beginCheckin(uid, now)
 
-	req, err := c.newRequest(context.Background(), http.MethodGet, theosPath, a, nil, "")
+	req, err := c.newRequest(ctx, http.MethodGet, theosPath, a, nil, "")
 	if err != nil {
 		return theosInfo{}, err
 	}
@@ -114,6 +121,7 @@ func (c *Client) probeTheos(a *auth.Auth) (theosInfo, error) {
 		msg := errorMessage(errBody)
 		if status == http.StatusForbidden && isCheckInRefused(errBody) {
 			c.lockCheckin(uid, now, checkinRefusedLock)
+			c.persistCheckin(a)
 			log.Printf("deepai checkin refused uid=%s lock=%s（保留上次余额，不标记待刷新）", uid, checkinRefusedLock)
 			return c.lastTheosInfo(uid)
 		}
@@ -125,6 +133,7 @@ func (c *Client) probeTheos(a *auth.Auth) (theosInfo, error) {
 		return theosInfo{}, errCreditsUnreadable
 	}
 	c.finishCheckin(uid, now, info, due)
+	c.persistCheckin(a)
 	return info, nil
 }
 
