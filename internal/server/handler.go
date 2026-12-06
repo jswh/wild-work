@@ -316,6 +316,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.Serv
 // stickyMaxReqs 粘性路由连续成功轮换阈值（默认 50）。
 const stickyMaxReqs = 50
 
+// loomyBreakerCooldown loomy 渠道熔断时长（工单 25，owner 2026-12-06 令：停用 3 分钟）。
+// 包级变量仅为测试可改小；不新增配置项（与 internal/loomy 重试预算同一纪律）。
+var loomyBreakerCooldown = 3 * time.Minute
+
 // stickyKey 粘性路由 key（按渠道独立）
 func (h *Handler) stickyKey(kind provider.Kind) string { return kind.String() }
 
@@ -1146,6 +1150,20 @@ func (h *Handler) serveRotation(
 			statRow.Status = status // 所有透传出口（单账号/请求级/惩罚后）共用
 			h.stickyClear(rt)
 			kind := rt.Upstream.Classify(status, string(respBody))
+			// loomy 渠道熔断（工单 25，owner 2026-12-06 令）：loomy 客户端内部已按策略
+			// 「固定隔 1s × 最多 5 次重试」消化过瞬时 502/503；能逃到这里的 502/503
+			// 必然是重试耗尽（见 loomy.ChatStream 契约注释）⇒ 上游持续不可用。
+			// 此时把该池全部账号软冷却 3 分钟（单号渠道即整条渠道下线）：窗口内
+			// 后续请求在挑号阶段即被跳过，由入口降级链顶替（已配置备胎时 agent
+			// 拿到的是备胎响应而非 502）；本次请求仍按 5xx 语义透传原文。
+			// 不计账号错误、不动面板徽标 —— 冷却到期自动恢复，熔断可反复触发。
+			if rt.Kind == provider.Loomy && (status == http.StatusBadGateway || status == http.StatusServiceUnavailable) {
+				for _, st := range rt.Pool.List() {
+					rt.Pool.Cooldown(st.UID, pool.CoolSoft, loomyBreakerCooldown, "loomy 502 重试耗尽，渠道熔断 3 分钟")
+				}
+				log.Printf("loomy channel breaker platform=%s accounts=%d cooldown=%v（502/503 重试耗尽，整条渠道停用）",
+					rt.Kind, len(rt.Pool.List()), loomyBreakerCooldown)
+			}
 			// 单账号渠道：任何账号级惩罚都等于整条渠道下线，故一律原文透传、不罚账号。
 			// 尤其在 429（唯一需要的背压）上：冷却后后续请求会在挑号阶段被挡成
 			// no_healthy_account，反而不如透传 429 让客户端按 Retry-After 自行重试。

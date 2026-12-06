@@ -5,7 +5,7 @@
 // 原样透传 ⇒ 下游 agent（Codex / pi）把一次抖动当成整段会话失败；且 handler 在 5xx 出口
 // **先清粘性路由** ⇒ 与账号健康无关的抖动会打散「同对话同账号」。
 //
-// 策略（决策台账 D1–D13）：
+// 策略（决策台账 D1–D14）：
 //   - 只吸收「上游根本没把请求送出去」的失败：HTTP 502/503，以及**快速**的传输层瞬态
 //     （连接被重置 / 被拒 / broken pipe / EOF）；
 //   - 明确不吸收：500（存在确定性形态）、504 与「等响应头超时」（上游可能**已开始生成**，
@@ -14,12 +14,20 @@
 //     立即返回该响应，不看「首次是什么」；
 //   - 固定同一账号、不计账号错误、不轮换、不触发模型降级链（本包不通知 handler）；
 //   - 只在**响应头阶段**（流为 nil、下游零字节）重试，对下游协议安全。
+//
+// 节奏与熔断（D14，owner 2026-12-06 令，工单 25）：
+//   - 502 后**固定间隔 1s** 重试，最多 5 次重试（总尝试 = 首次 + 5 = 6 次）；
+//     原指数退避（1s/2s/4s + 抖动）废止——owner 明确指定「隔一秒」。
+//   - 重试仍全部 502/503 ⇒ 重试预算耗尽，本函数按既有契约返回最后一次上游错误；
+//     **handler 侧随即将整条 loomy 渠道（该池全部账号）停用 3 分钟**（熔断），期间
+//     请求在挑号阶段即被跳过、走降级链顶替，不再空撞上游。本包仍不持有 pool，
+//     熔断的落点在 internal/server/handler.go（判据：ChatStream 返回 502/503 必然
+//     是重试耗尽——未耗尽的都在上面被吸收，见 ChatStream 契约注释）。
 package loomy
 
 import (
 	"errors"
 	"io"
-	"math/rand"
 	"net"
 	"net/http"
 	"strings"
@@ -29,12 +37,15 @@ import (
 
 // 重试预算与退避：包级非导出**变量**（工单要求：测试内可改小；不新增配置项、不注入 clock）。
 var (
-	// chatMaxAttempts 一次逻辑请求的总尝试次数 = 首次 + 最多 3 次重试。
-	chatMaxAttempts = 4
-	// chatRetryBaseDelay 退避基准（指数退避 1s / 2s / 4s + ±25% 抖动）。
+	// chatMaxAttempts 一次逻辑请求的总尝试次数 = 首次 + 最多 5 次重试（D14，owner 令）。
+	chatMaxAttempts = 6
+	// chatRetryBaseDelay 重试的固定间隔（D14：隔 1 秒，不再指数退避、不再抖动）。
 	chatRetryBaseDelay = time.Second
-	// chatRetryDeadline 总死线，自首次尝试起算（对下游的「最多多等约 10s」承诺）。
-	chatRetryDeadline = 10 * time.Second
+	// chatRetryDeadline 总死线，自首次尝试起算，是护栏而非策略：判据内的可重试失败
+	// 都是快速形态（502/503 + 快速传输层瞬态），常规节奏 6 次尝试 + 5×1s 等待 ≈ 6s，
+	// 远低于死线；只有单次尝试本身缓慢（如慢速 502）才可能触发截断——那类序列
+	// 无论截不截都会以熔断收场，截断只是让 agent 少等。
+	chatRetryDeadline = 30 * time.Second
 )
 
 // chatRetryable 单点判据：这一次尝试的失败是否值得原地重试。
@@ -82,11 +93,10 @@ func chatRetryableErr(err error) bool {
 	return false
 }
 
-// chatBackoff 第 attempt 次重试前的等待（指数退避 + ±25% 抖动，避免并发请求同步重试）。
+// chatBackoff 第 attempt 次重试前的等待：固定 1s（D14，owner 明确指定「隔一秒」；
+// 不再指数退避、不再抖动——单号渠道并发同步重试的风险由熔断兜底，不需要抖动）。
 func chatBackoff(attempt int) time.Duration {
-	d := chatRetryBaseDelay << (attempt - 1)
-	jitter := time.Duration(rand.Int63n(int64(d/2+1))) - d/4
-	return d + jitter
+	return chatRetryBaseDelay
 }
 
 // chatAttemptReason 一行失败描述（状态码 + 截断的响应体；传输层错误取原文）。

@@ -27,12 +27,14 @@ import (
 
 // fastChatRetry 把重试预算调到毫秒级（测试不得真睡满 7 秒），用例结束自动还原。
 // 失败即用户可见错误的反向护栏。
+// 尝试次数不在这里覆写：生产默认值（首次 + 5 次重试 = 6）由 TestRetryPolicyLocked
+// 锁定，耗尽类测试直接用默认值跑（间隔毫秒级，6 次也在毫秒内完成）。
 func fastChatRetry(t *testing.T) {
 	t.Helper()
-	oldMax, oldBase, oldDeadline := chatMaxAttempts, chatRetryBaseDelay, chatRetryDeadline
-	chatMaxAttempts, chatRetryBaseDelay, chatRetryDeadline = 4, time.Millisecond, 2*time.Second
+	oldBase, oldDeadline := chatRetryBaseDelay, chatRetryDeadline
+	chatRetryBaseDelay, chatRetryDeadline = time.Millisecond, 2*time.Second
 	t.Cleanup(func() {
-		chatMaxAttempts, chatRetryBaseDelay, chatRetryDeadline = oldMax, oldBase, oldDeadline
+		chatRetryBaseDelay, chatRetryDeadline = oldBase, oldDeadline
 	})
 }
 
@@ -421,5 +423,25 @@ func TestChatNoRetryOnHeaderTimeout(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&attempts); got != 1 {
 		t.Fatalf("尝试次数 = %d, want 1（慢失败不重试）", got)
+	}
+}
+
+// TestRetryPolicyLocked 策略锁（D14，owner 2026-12-06 令，工单 25）：
+// 首次 + 5 次重试 = 6 次总尝试；重试间隔固定 1s（不再指数退避、不再抖动）；
+// 总死线 30s 只是护栏。改生产默认值必须过这关，防止无意识地回退到旧节奏。
+func TestRetryPolicyLocked(t *testing.T) {
+	if chatMaxAttempts != 6 {
+		t.Fatalf("chatMaxAttempts = %d, want 6（首次 + 5 次重试，工单 25）", chatMaxAttempts)
+	}
+	for attempt := 1; attempt <= 5; attempt++ {
+		if got := chatBackoff(attempt); got != chatRetryBaseDelay {
+			t.Fatalf("chatBackoff(%d) = %v, want 固定 %v（隔一秒，不指数退避）", attempt, got, chatRetryBaseDelay)
+		}
+	}
+	if chatRetryBaseDelay != time.Second {
+		t.Fatalf("chatRetryBaseDelay = %v, want 1s", chatRetryBaseDelay)
+	}
+	if chatRetryDeadline != 30*time.Second {
+		t.Fatalf("chatRetryDeadline = %v, want 30s（护栏值）", chatRetryDeadline)
 	}
 }

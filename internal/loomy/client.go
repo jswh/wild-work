@@ -341,6 +341,10 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 // 上游瞬时失败（502/503 + 快速传输层抖动）在**本函数内**被吸收：固定同一账号、
 // 不计账号错误、不轮换、不触发降级链（对 handler / 挑号 / 粘性路由完全无感）。
 // 预算耗尽后把**最后一次**尝试的上游错误原样返回（既有透传语义，不包装）。
+//
+// 契约不变量（handler 的 loomy 熔断判据依赖它，工单 25）：502/503 是可重试判据，
+// 未耗尽的 502/503 绝不会逃出本函数 ⇒ **本函数返回 502/503 必然意味着重试预算
+// 已耗尽**（上游持续不可用），handler 据此把整条渠道停用 3 分钟。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
 	// 校验集合 = 静态表 ∪ 已拉取到的动态目录（见 knownModel）。
 	if m := modelOf(body); m != "" && !c.knownModel(m) {
