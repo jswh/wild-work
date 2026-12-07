@@ -9,7 +9,10 @@
 ## 运行
 
 ```bash
-node scripts/e2e/fallback-primary-overlap.mjs
+node scripts/e2e/fallback-primary-overlap.mjs   # 降级链/备胎重叠 17 story
+node scripts/e2e/codearts-effort.mjs            # codearts 思考档位（面板侧）8 story
+bash scripts/e2e/codearts-effort.sh             # codearts 思考档位（Go 整机层）18 例
+bash scripts/e2e/modelscope-credits.sh          # ModelScope 魔粒额度面（Go 整机层）
 ```
 
 前置：Node ≥ 18（用到内建 `fetch`）、Go 工具链（脚本会 `go build ./cmd/wild-work`）。
@@ -58,6 +61,8 @@ node scripts/e2e/fallback-primary-overlap.mjs
 |---|---|
 | `fallback-primary-overlap.mjs` | 具体套件：spec 的 17 条 user story，每条一个 story 块 |
 | `modelscope-credits.sh` | **Go 整机层**套件的可复跑入口（`internal/app/e2e_modelscope_*_test.go`，说明见下节） |
+| `codearts-effort.mjs` | 具体套件：codearts 思考档位在**面板侧**的 8 条 story（档位渲染 + 思考强度编辑区 ⇄ 后端落盘/热生效） |
+| `codearts-effort.sh` | 同一特性的**Go 整机层**可复跑入口（`internal/app/e2e_codearts_*_test.go`：假上游 + 真端口 + 出站 body 断言） |
 | `lib/harness.mjs` | 起/停 daemon + 加载面板的编排、断言收集、彩色汇总 |
 | `lib/backend.mjs` | 编译与启停真 daemon（隔离 home、空闲端口、就绪探测、config 读写） |
 | `lib/panel.mjs` | 在最小 DOM 里求值真 app.js，并把「用户手势」封装成 `typeInlineAndEnter()` 这类入口 |
@@ -65,7 +70,7 @@ node scripts/e2e/fallback-primary-overlap.mjs
 
 写新套件时只加 `scripts/e2e/<feature>.mjs`，复用 `lib/`；不要复制 DOM 或后端编排。
 
-### 唯一的例外：`modelscope-credits.sh`（Go 整机层）
+### 例外一：`modelscope-credits.sh`（Go 整机层）
 
 它不满足本目录「真 daemon + 真 app.js」的范式，因为那套范式要求驱动**面板**；而 ModelScope
 魔粒额度面的失败面在**双 host 装配**上（额度端点挂在主站 `modelscope.cn`，对话挂在
@@ -82,6 +87,71 @@ bash scripts/e2e/modelscope-credits.sh -run FIFO   # 附加参数原样透传给
 覆盖票 02（余额/今日用量/面板口径/失败保快照）、票 03（逐笔到期 FIFO 与 ΣRemain 对齐）、
 票 04（`claimed` / `already_claimed` / `no_campaign` 三态与文案）。**不联网、不打真上游**：
 凭据是假 token，两个 host 都是 httptest。
+
+### 例外二：`codearts-effort.sh`（Go 整机层，**因为关键证据只在出站方向**）
+
+同一条分界线，但理由更硬：codearts 思考档位这条链的成败判据是
+**「上游究竟收到了哪个 `reasoning_effort`」**——它只存在于**出站 body**，
+面板和网关的响应体里都看不出来。而 Node 层没有注入上游基址的手段
+（`codearts.Client.Base` 是包内常量，只有 `Client.Base` 这个 Go 测试口），
+所以这一层必须在 Go 里写：
+
+```bash
+bash scripts/e2e/codearts-effort.sh                 # 全部（-v，18 例）
+bash scripts/e2e/codearts-effort.sh -run Alias      # 附加参数原样透传给 go test
+```
+
+假上游是一台 httptest（builtin 目录 + SSE 对话 + 会话心跳 + 积分），
+真 `codearts.Client` 的 `Base` 指过去，经真 TCP 端口打 `/v1/*` 与 `/api/*`。
+**记录出站 body 是这台的唯一目的**：断言 `reasoning_effort` 的归一结果、`reasoning`
+对象是否被剥、`model` 是否回写成上游注册的原样 id（R176）、会话坑位是否归还（R145）。
+
+两个套件的分工要写清楚，否则会有人以为 Node 层漏测了上游语义：
+
+| 判据 | 在哪一层 | 为什么 |
+|---|---|---|
+| 上游收到的 `reasoning_effort` / `reasoning` / `thinking` | Go（`codearts-effort.sh`） | 只有假上游能看到出站 body |
+| `/v1/models` 与 `/api/fees` 宣告了三档（含静态兜底、含别名继承） | Go | 同上：要看真 HTTP 响应，且要能注入目录故障 |
+| 面板**渲染**出档位小字 / 思考强度编辑区保存 ⇄ 落盘 ⇄ 回显 | Node（`codearts-effort.mjs`） | 真 `app.js` 事件 + 真 daemon |
+| 保存后**下一个请求**的档位是否变（热更新链） | Go | `/api/state` 读的就是配置，热更新断线在面板层**完全不可见** |
+
+因此 Node 那个套件的 daemon **不接 codearts 账号**（接了就会去
+`snap-access.cn-north-4.myhuaweicloud.com` 拉目录 = 违反 §0.1），
+它用 codearts 的模型 ID 字符串驱动「思考强度」编辑区（后端是哑管道，不校验模型存在性），
+档位渲染则用**声明了档位的自定义渠道**驱动（同一条 `effort-tag` 代码路径、零上游请求）。
+
+## codearts 思考档位：spec → 脚本对照（下一轮 acceptance 的导航）
+
+来源 spec：`.scratch/codearts-effort/spec.md`（不在当前 worktree，见开发机原仓）。
+**下表只解决「哪些行为值得关注」，不是「照着跑一遍就算验过」**——acceptance 要求当场以
+用户身份重新操作并重新取证，脚本回放不算证据。
+
+| spec 里的用户可见行为 | 脚本落点 |
+|---|---|
+| 客户端发 low/high/max → 上游收到同一个值 | Go `CAEffortStrongIdentityLevels` |
+| 客户端发 medium/minimal/xhigh/大小写/空白 → 落到三档之一 | Go `CAEffortClientVocabularyMapped` |
+| 映射不出的档位（off/none/未知/空/非字符串/null）→ 上游**没有**该字段 | Go `CAEffortUnmappableDropped` |
+| `/v1/models` 宣告 `[low,high,max]`，且不编造默认档/可否关闭 | Go `CAModelSurfaceDeclaresEfforts` |
+| 上游目录挂掉时静态兜底同样宣告 | Go `CAModelSurfaceStaticFallback` |
+| 面板费率表逐行带档位（与 `/v1/models` 同源） | Go `CAPanelFeesMirrorModelSurface` + Node `US-P01` |
+| 别名 `developer`/`devops` 继承主力能力、对话走主力 + 归一后档位 + 日志留痕 | Go `CAAliasInheritsEfforts` |
+| Responses（新旧两形状）/ Anthropic 入口的档位也能到上游 | Go `CACompatEntriesForwardEffort` |
+| 「关闭思考」走 `thinking:{type:disabled}` 且**不**同时发 effort | Go `CAThinkingDisabledNotSentAsEffort` |
+| 其它渠道收到的档位原样不动（归一只属于 codearts） | Go `CAOtherChannelsUntouched` |
+| 版本号未因本特性 bump（spec D6） | Go `CAVersionNotBumped` |
+| 面板「思考强度」注入与客户端显式档位互不覆盖 | Go `CAPanelEffortInjectionCoexists` + Node `US-P02/US-P03` |
+| 档位不影响流完整性（正文到达、DONE 归一、坑位归还） | Go `CAStreamIntegrityWithEffort` |
+| 非流式聚合同样吃到档位 | Go `CAEffortOnNonStream` |
+| 出站 `model` 是上游注册的原样 id（R176，同具 body） | Go `CAUpstreamModelRewriteWithEffort` |
+| 面板保存后**下一个请求**即按新档位（热更新链） | Go `CAPanelEffortHotApplies` |
+| 思考强度编辑区：增 / 删 / 改档 / 全局默认分离 / 非法输入本地拦下 / 回读服务端态 | Node `US-P02`–`US-P08` |
+| pi 插件的 `thinkingLevelMap` 形态（off 哨兵串、medium→high、minimal/xhigh 隐藏） | Go `CASpecPluginLayerWiring`（本机无插件时 SKIP） |
+| 插件 README 的旧结论已改写（不得再说 codearts 关不掉思考） | Go `CASpecDocClaimsWiring`（同上） |
+
+**spec §8 的验收闸（≤7 请求、低/高三发取中位数）本轮刻意没有自动化**：它要求
+`reasoning_tokens` 的**真实差值**，只能在真账号上测（§0.1 单发纪律 + 专用小号）。
+脚本能证明的是「线上发的就是 low/high/max」，不能证明「上游真的按档位思考」——
+后者是 acceptance 阶段由 owner 执行的最后一格。
 
 ## 变异验证（本层是否真的有牙）
 
@@ -108,6 +178,36 @@ Go 整机层（`modelscope-credits.sh`）同样逐条验过：
 | 临期窗口未接线（`ExpiringDays=0` ⇒ 回退默认 1 天） | `BalanceUsageAndPanel/面板口径`、`PerGrantExpiryFIFO`（`expiring_credits` = 0） |
 | AI 区凭据加载改读 CN 目录（`LoadModelscopeAIDir` 串区） | `TwoZonesIndependent`（CN 账号数 2） |
 
+`codearts-effort.sh`（Go）与 `codearts-effort.mjs`（Node）这一对逐条验过
+（每处都是**临时改回旧行为 → 跑 → 确认变红 → 还原**，`git status` 复原为零差异）：
+
+| 变异 | 变红的用例 |
+|---|---|
+| `mapEffort` 的 `medium` 改回恒等（不下发 high） | Go：`ClientVocabularyMapped`、`AliasInheritsEfforts`、`CompatEntriesForwardEffort`、`PanelEffortInjectionCoexists` |
+| `body.go` 无条件 `delete reasoning_effort`（旧 10-17 行为） | Go：`StrongIdentityLevels`、`ClientVocabularyMapped`、`AliasInheritsEfforts`、`CompatEntriesForwardEffort`、`PanelEffortInjectionCoexists` |
+| 未知档位下发**空串**而不是删键 | Go：`EffortUnmappableDropped`（6 条）、`ThinkingDisabledNotSentAsEffort` |
+| `mergeCatalog().add` 漏填 `ReasoningEfforts`（动态目录路径） | Go：`ModelSurfaceDeclaresEfforts`、`ModelSurfaceStaticFallback`、`AliasInheritsEfforts` |
+| `/api/fees` 行不再透传 `ReasoningEfforts` | Go：`PanelFeesMirrorModelSurface`（逐行红） |
+| `efSyncer` 不推内层 handler（保存后不热生效） | Go：`PanelEffortHotApplies`（Node 层**看不见**——`/api/state` 读的就是配置） |
+| `Responses` 不再把 `reasoning.effort` 折成 `reasoning_effort` | Go：`CompatEntriesForwardEffort`（两形状各一条） |
+| `Anthropic` 的 `thinking.enabled` 不再折成 effort | Go：`CompatEntriesForwardEffort`（第 3 条） |
+| `UpstreamModel` 不做归一出站回写（R176） | Go：`UpstreamModelRewriteWithEffort` |
+| 费率页 `effortTag()` 恒返回空 | Node：`US-P01`（3 条） |
+| 保存思考强度时把 `*` 混进模型级列表 | Node：`US-P03`（3 条） |
+
+
+## 基线既有失败（非本层引入，2026-12-08 记录）
+
+`go test ./...` 当前有 **2 例时间敏感用例**在 05:4x 附近失败，与 e2e 层无关——
+把它们要验的东西整段 stash 掉（`git stash push -u`）后仍原样变红，已确认是基线问题：
+
+- `internal/app` 的 `TestExpiringDaysDrivesSnapshotWindow`
+- `internal/scheduler` 的 `TestCheckinPathUsesConfiguredExpiringWindow`
+
+两者都依赖 `nextMorningAt(now, 5, 47)`：当前时刻正好落在 05:43~05:47 之间，
+「明天 05:47」被算成**今天** 05:47（`t.After(now)` 仍真），于是「明日到期」的样本
+落进「今日」桶 —— 1 天窗口的期望值 0 与实际不符。**这是被测用例对时钟的依赖，不是产品缺陷**
+（product 行为按 R112b 的自然日口径是对的）。本轮按「不改产品代码、只记录」的纪律留在此处。
 
 ## 已知限制
 
@@ -119,3 +219,12 @@ Go 整机层（`modelscope-credits.sh`）同样逐条验过：
 4. **面板轮询被停用**：`setInterval` 在沙箱里替换为空实现，story 内的刷新一律显式驱动；
    否则 15s/30s 的轮询会在断言中途改状态。
 5. 需要 Go 工具链：没有 `go` 时脚本在编译阶段直接失败（不静默跳过）。
+   `codearts-effort.sh` 会先找 `$HOME/go/bin/go`、`/usr/lib/go/bin/go`、`/usr/local/go/bin/go`
+   兜底（本仓常在没有 `go` 的机器上装自备 toolchain）。
+6. **面板层不接 codearts 账号**（`codearts-effort.mjs`）：接了 daemon 就会去真实华为云拉目录
+   （`Client.Base` 是包内常量，Node 层没有注入口）⇒ 违反 §0.1。故该套件用模型 ID 字符串
+   驱动「思考强度」编辑区（后端哑管道不校验模型存在性），档位**渲染**用声明了档位的
+   **自定义渠道**驱动（同一条 `effort-tag` 路径）。上游语义一律归 `codearts-effort.sh`。
+7. **`codearts-effort.sh` 的 pi 插件断言会在本机缺席时 SKIP**：插件是用户本机扩展
+   （`~/.pi/agent/extensions/wildwork/`），不进本仓。缺席是 `t.Skip` 而非静默通过——
+   跑 `-v` 时能看到 `--- SKIP`，CI 里缺失不会伪装成绿。

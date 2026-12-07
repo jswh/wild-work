@@ -28,8 +28,12 @@ const EXPORTS = `
 ; globalThis.__T = {
   openSettings, closeSettings, renderFbList, saveModelFallback, loadState, loadFees,
   fbSanitize, fbFromSet, fbAppendTo, fbSelfLoop,
+  renderEffList, saveReasoningEfforts,
+  openModelSearch, closeModelSearch, renderModelSearch, collectAllModels,
   __setFbRules: (rs) => { fbRules = rs; },
   __getFbRules: () => fbRules,
+  __getEffRules: () => effRules,
+  __getLastFees: () => lastFees,
   __getState: () => state,
 };`;
 
@@ -191,6 +195,47 @@ export async function openPanel({ baseURL }) {
     fromInputs: () => fbList().querySelectorAll(".fb-from-edit").map((n) => n.value),
     async reloadState() { await T.loadState(); },
     close() { T.closeSettings(); },
+
+    // ---- 思考强度（设置弹层「思考强度」区）与费率页档位小字 ----
+    /** Types the model/level pair and clicks 添加映射 (user's manual-entry path). */
+    addEffortRule(model, effort) {
+      el("effModelInput").value = model;
+      el("effEffortInput").value = effort;
+      el("btnEffAdd").onclick();
+      return { err: el("effErr").textContent, rules: T.__getEffRules() };
+    },
+    /** Clicks 保存思考强度 and waits for the POST to settle. */
+    async saveEffort() {
+      await T.saveReasoningEfforts();
+      return { err: el("effErr").textContent, toast: helpers.toast(), rules: T.__getEffRules() };
+    },
+    setEffortGlobal(value) {
+      const inp = el("effGlobalInput");
+      inp.value = value;
+      fire(inp, "input");
+    },
+    effortGlobal: () => el("effGlobalInput").value,
+    effortRules: () => T.__getEffRules(),
+    effortDirty: () => el("effDirty").style.display,
+    /** Fee page HTML (what the user reads in the 费率 tab). */
+    feesHtml: () => el("feesBox").innerHTML,
+    /** Rows of the model-search overlay after typing `q`. */
+    searchRows(q) {
+      T.openModelSearch();
+      T.renderModelSearch(q || "");
+      return el("modelSearchList").querySelectorAll(".ms-row").map((n) => ({
+        mid: n.dataset.mid || "",
+        html: n.innerHTML,
+      }));
+    },
+    closeSearch() { T.closeModelSearch(); },
+    /** Clicks the first 🗑 in the 思考强度 list (delegated handler on #effList). */
+    deleteFirstEffortRule() {
+      const btn = el("effList").querySelector("[data-del-eff]");
+      if (!btn) throw new Error("effList 里没有删除按钮（映射列表为空？）");
+      fire(btn, "click");
+      return T.__getEffRules();
+    },
   };
   return helpers;
 }
