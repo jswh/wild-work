@@ -41,12 +41,12 @@
 - **零 token 落盘**：日志/面板/消息框**绝不输出** access/refresh token（调试用假 token）。
 - **不推翻已定决议**：除非有强理由，并**同步更新** `docs/决议项.md` 与下方索引表。
 - **每次代码变更后重建 `dist/wild-work.exe`**（见 §4）。
-- **不模拟 App 登录/跨端伪装**去触发额度发放（R32）；**不做薅羊毛式自动化**（R30）。
+- **风险由使用者自负**：本项目是逆向渠道集成，不可能完全无风险。**原「不模拟 App 登录 / 跨端伪装触发额度发放」「不做薅羊毛式自动化」红线已废止**（原 R30/R32，2026-12-07 owner 决议删除）；此类登录奖励/额度领取自动化可按需实现，风险由使用者承担。
 - **push origin 一律 owner 逐次明确授权**（2026-11-28，上游合并越权 push 复盘）：无冲突合并不构成免推条件——本地 merge/测试/构建可自主做，`git push origin` 前必须 owner 明确说过这一次可以推。发版 tag 与发布同理（逐次授权）。
 
 ---
 
-## 1. 决议项索引（R1–R183）
+## 1. 决议项索引（R1–R184）
 
 **全文（含证据链、反例、已知限制）见 [`docs/决议项.md`](docs/决议项.md)** —— 改动相关代码前必读对应条目。
 
@@ -70,7 +70,6 @@
 | R23b | **分析纪律：观察性数据只能提假设，定因果必须做对照实验** |
 | R24 | 清言是正常多账号渠道（`SingleAccount` 不设）；`SingleAccount` 是结构性声明，不是保险丝 |
 | R29 | 轮换语义 = 粘性路由 + 错误惩罚 + **同请求内换号**（账号级错误不留给客户端重试） |
-| R30/R32 | 不自动化「伙伴/群聊」任务；不模拟 App 登录（跨端伪装风控风险高） |
 | R31 | 每日登录积分走 `daily_login_score`（幂等，`10001 今日已领取` 是正常语义） |
 | R34 | **新增渠道必须补 `go xxxSch.Run(sctx)`**，否则自动签到/保活静默不运行 |
 | R35 | 流式请求必须用独立的 `StreamHTTP`（**不设** `Client.Timeout`） |
@@ -216,7 +215,8 @@
 | R180 | **Loomy 短信登录表单由面板承载（不再起本机回环引导页）；两个动作变面板端点、msgid 只在服务端；面板未鉴权且监听非环回时拒绝**（2026-12-03，真机驱动） | 网关跑在手机 Termux + PC 打开面板时，旧实现 `net.Listen("tcp","127.0.0.1:0")` 起的引导页地址在用户机器上必然打不开（`auth_url = http://127.0.0.1:41327/` 实测）⇒ 渠道整体不可添加；「粘回调」兜底对本渠道不成立（msgid 与验证码的产物都在网关侧）。现 `Start` 不监听、返回空串，`POST /api/login/loomy/send_code` / `/submit` 承载发码与提交（`SubmitCode` 保留 R128 的三级 msgid 兜底与 `isCurrent` 守卫），前端换面板弹层并**同时起 `startLoginPoll()`**（否则账号已入库、面板卡在「正在保存账号…」）；「非环回监听且未设 `admin_password`」⇒ 409。详见 [`docs/决议项.md`](docs/决议项.md) R180 |
 | R181 | **Loomy 502 容错升级：固定隔 1s 重试 5 次（总尝试 6 次），仍 502/503 ⇒ 整渠道停用 3 分钟（渠道级熔断）**（2026-12-06，owner 直派 task #25）：判据不变（502/503+快速传输层瞬态可重试），`chatMaxAttempts` 4→6、退避改固定 1s、死线 10s→30s 护栏；handler 层新增渠道级熔断（502/503=重试耗尽 ⇒ 全池 CoolSoft 3min）。回归：retry 策略锁 + 3 熔断用例全绿 |
 | R182 | **DeepAI 签到环升级：状态落盘（重启不重置、不重复烧当日签到预算）+ 推理前补签（首个推理即对齐真模型，不落替身窗口）**（2026-12-07，owner 直令「按 C 修复」）：签到环经 `auth.Extra` 随 auth 原子写盘、惰性恢复（nonce TTL 校验）；对话请求进上游前过 `ensureCheckIn`（10s 预算）拉 nonce 本请求回传。回归：5 例新增全绿（63 包） |
-| R183 | **codearts 思考档位端到端生效：出站 mapEffort 归一转发 + 模型面宣告 `[low,high,max]` + pi 插件跨档映射（medium→high / off→哨兵串），推翻 10-17「实测无效」**（2026-12-05，owner 实测 + 胖虎探针 msg 17509295）：三处独立断点（body.go 删字段 / 模型面不宣告 / 插件不生成 map）；映射后未知值永不达上游；`reasoning` 对象仍剥（已折叠为 reasoning_effort）；档位渠道级声明、样本 glm-5.3-flash、未逐模型；过渡态任意顺序部署无害；验收=部署后 low×3 vs max×3 中位数 + developer medium→high（≤7 请求）。详见 [`docs/决议项.md`](docs/决议项.md) R181 |
+| R183 | **codearts 思考档位端到端生效：出站 mapEffort 归一转发 + 模型面宣告 `[low,high,max]` + pi 插件跨档映射（medium→high / off→哨兵串），推翻 10-17「实测无效」**（2026-12-05，owner 实测 + 胖虎探针 msg 17509295）：三处独立断点（body.go 删字段 / 模型面不宣告 / 插件不生成 map）；映射后未知值永不达上游；`reasoning` 对象仍剥（已折叠为 reasoning_effort）；档位渠道级声明、样本 glm-5.3-flash、未逐模型；过渡态任意顺序部署无害；验收=部署后 low×3 vs max×3 中位数 + developer medium→high（≤7 请求）。详见 [`docs/决议项.md`](docs/决议项.md) R183 |
+| R184 | **新增 OpenAI Whisper 兼容语音转写端点 `POST /v1/audio/transcriptions`（WorkBuddy ASR 后端，PR #248 + 补修账号惩罚/multipart 头注入）**（2026-12-15，上游原文编号 R181，本地合并时顺延避撞）：新增可选能力接口 `provider.AudioTranscriber`（与 `ImageGenerator` 同构）；`internal/upstream/asr.go` 走 `{billingBase}/agenttool/v1/asr`（multipart 字段 `audio`、Bearer + 账号头族、**不发会话头**）；`internal/server/handler_audio.go` 收 Whisper 兼容 `file`/`audio`，`model` 前缀路由（省略默认 `workbuddy/workbuddy-asr`），未实现渠道回 400 `invalid_model`；合并后补修：① `penalizeAudio`（`ErrSessionDead`→标记、`ErrSoftRate`→模型级冷却、`ErrHardCredit`→硬冷却、请求级不罚号、传输层不罚号不换号）；② `escapeQuotedParam`/`sanitizeHeaderValue` 防 multipart part 头注入；`language`/`prompt` 忽略为已知限制。详见 [`docs/决议项.md`](docs/决议项.md) R184 |
 
 > ⚠️ **R71 附带的实测纪律**（也是 §0.1 的来源）：上游校验的是**头族齐全**而非单点
 > （只补 `X-Conversation-ID` 仍被拒）；且 `X-Conversation-ID` 的**取值形态不被校验**
@@ -540,7 +540,7 @@ bash scripts/probe-dump.sh summarize                # 汇总各渠道 usage 字�
 | [README.md](README.md) | 用户文档 |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | 开发者文档（面向 AI Agent） |
 | [AGENTS.md](AGENTS.md) | **本文件**：纪律 + 决议索引 + 关键不变量 + 构建发版 |
-| [docs/决议项.md](docs/决议项.md) | **R1–R183 决议全文**（证据链、反例、已知限制） |
+| [docs/决议项.md](docs/决议项.md) | **R1–R184 决议全文**（证据链、反例、已知限制） |
 | [docs/渠道接入备忘.md](docs/渠道接入备忘.md) | 各渠道协议要点、凭据模型、已知限制与踩坑 |
 | [docs/接口参考.md](docs/接口参考.md) | 面板区块规划 + 管理 API 全量清单 |
 | [docs/模型降级链定义.md](docs/模型降级链定义.md) | **模型降级链的唯一权威定义**：三维归因、错误类型全量归属、两条触发路径、三条硬规则、已知限制（R94） |

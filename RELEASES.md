@@ -4458,3 +4458,66 @@ ledger/stats 文件，而 `App.Close()` 原先不等它收尾 —— Windows 上
 - `go build ./... && go vet ./...` 全绿；`go test ./...`（全部包）全通过；`node scripts/ui-static-check.mjs` 全通过。
 - 新增回归：`internal/login_loomy` 12 例（下发失败就地重试 / 提交不传 msgid / 状态不含 msgid 与凭据 / 收尾后提交拒绝且不触上游 / 跨会话 msgid / 无记录本地拒 / 字段变体 / 信封 code 非白名单 / 顶层 msgid / 缺 msgid 报协议 / desc 透传 / 已取消会话不复活）+ `internal/app/loomy_login_api_test.go` 4 例（路由注册 / 非法号码本地拒 / 409 硬闸 / 未登录 401）+ `scripts/ui-static-check.mjs`（不再 `window.open` / 必须起轮询 / 弹层三件套 / 只发手机号+验证码 / 取消通知后端）。
 - **上游请求纪律（§0.1）**：本轮合入未新增任何真实上游请求（真机验证为 fork 作者在手机网关上的既有记录）。
+# wild-work v2.15.2
+
+## 新增
+
+- **小浣熊：授权链接 + 粘贴回调登录（无桌面环境可用）**（合入 PR #245）。网关跑在 WSL/NAS/docker 等**无桌面环境**时，旧「网页版登录」要拉起网关机的本地浏览器（报"未找到 Edge/Chrome"）而网关机根本没有浏览器。新增路径：面板生成**一次性 state + 授权页 URL** → 用户复制到**任意浏览器实例**打开登录 → 把 `office-raccoon://auth/callback?code=…` 深链（或浏览器 Cookie 里的 `xhx_token`）粘回面板提交。`state` 逐字校验、code 单次有效（识别 `200035` 失效码）、与 A2A 同协议。多账号互不挤登录态（各账号在自选的浏览器实例里各自登录）。
+- **小浣熊：CDP 浏览器接管登录（可选自动化路径）**。复用 comate 的 `login.comate_browser_cdp` 配置，经 `cdp.Attach` 接管用户**已在跑**的浏览器开登录页自动捕获 `xhx_token`；`attached` 模式结束只解引用、**绝不杀用户浏览器**。配置了且端口通时前端自动优先走它，否则回落授权链接路径。
+- **小浣熊：新手任务（首次电脑端/手机端登录奖励）**。面板 raccoon 账号卡片加「新手任务」按钮，逐条领取首次登录奖励；`granted=false`（早已领过）幂等落定不重复加分。台账**按 uid 分桶**存独立文件 `onboarding-raccoon.json`（旧的全局一份格式读取时自动丢弃，避免把 A 号的领取记录错标到 B 号）。
+
+## 决议变更（owner 决议 2026-12-07）
+
+- **删除 R30/R32 与 §0.2 相关红线**：本项目是逆向渠道集成，不可能完全无风险。原「不模拟 App 登录 / 跨端伪装触发额度发放」（R32）、「不做薅羊毛式自动化」（R30）两条红线**已废止**；此类登录奖励/额度领取自动化可按需实现，**风险由使用者自负**。`docs/决议项.md`、`AGENTS.md` §0.2/§1 索引同步删除，残留引用加注「已废止」。
+
+## 已知限制
+
+- `xhx_token` 有效期约 30 天，过期需重贴（与 A2A 同约束）。
+- IAM token 无 refresh 段是正常形态（新版 OIDC）。
+- 授权链接 15 分钟 TTL。
+
+## 验证
+
+- `go build ./... && go vet ./...` 全绿；`go test ./...`（全部包）全通过；`node scripts/ui-static-check.mjs` 全通过；前端 `node --check` 通过。
+- 新增回归：`internal/login_raccoon`（state 不匹配拒绝且不发兑换请求 / code 失效码 / Bearer 剥离 / `xhx_token` 三形态提取 / 死端点报错可读 / attached 语义锁）、`internal/raccoon`（双端身份头逐字锁 / 台账幂等不打上游 / 按 uid 分桶跨账号隔离 / 坏 JSON 退空 / 旧格式丢弃）。
+- 真机验证（fork 作者）：WSL 网关 + Windows 浏览器完成登录、新号领取两条任务入账。
+- **上游请求纪律（§0.1）**：本轮合入未新增任何真实上游请求（真机验证为 PR 作者的既有记录）。
+# wild-work v2.15.3
+
+## 新增
+
+- **新增 OpenAI Whisper 兼容语音转写端点 `POST /v1/audio/transcriptions`**（合入 PR #248，作者 C3H3-AI）。
+  新增可选能力接口 `provider.AudioTranscriber`（与 `ImageGenerator` 同构）；上游走 WorkBuddy 的
+  `{billingBase}/agenttool/v1/asr`（multipart 字段 `audio`，Bearer + 账号头族、**不发会话头**），
+  用已有 WorkBuddy 账号 token 直接调用、**不消耗积分**。入站兼容 Whisper 字段 `file`/`audio`，
+  `model` 前缀决定渠道（省略默认 `workbuddy/workbuddy-asr`），`response_format=text` 返回纯文本，
+  25MB 上限；未实现该能力的渠道明确回 400 `invalid_model`（不静默出错）。
+
+## 修复（PR #248 评审补修）
+
+- **账号惩罚缺失**：原实现转写失败只换号不罚号（登录态失效/限流的坏号永远留在池里被反复挑中）。
+  补 `penalizeAudio`（与生图 `penalizeImage` 逐项同构）：`ErrSessionDead` → `MarkSessionDead`、
+  `ErrSoftRate` → 模型级冷却（走 `softRateCooldown` 解析重置点）、`ErrHardCredit` → 硬冷却、
+  `ErrWafBlock/ErrAccountFault` → 软冷却、请求级类别不罚号但仍轮转、传输层错误**不罚号不换号**（R109 口径）。
+- **multipart part 头注入**：原实现手写 `Content-Disposition` 直接拼客户端传来的 `filename`
+  （含 CR/LF 可注入额外 part 头）。补 `escapeQuotedParam`（丢弃 CR/LF 与控制字符 + 转义 `\` 与 `"`）
+  与 `sanitizeHeaderValue`（清 `contentType` 的 CR/LF）。
+
+## 已知限制
+
+- 客户端传的 `language` / `prompt` 被忽略（Whisper 兼容性缺口）。
+- 当前仅 WorkBuddy（国内版）实现 ASR，`workbuddyai`（国际版）未实现。
+- `r.ParseMultipartForm(32<<20)` 未走 `MaxBytesReader`（与既有 images 路径同款模式）。
+
+## 决策记账（R184，上游原文编号 R181）
+
+- 新增决议项（语音转写端点 + 评审补修）：上游登记为 R181，合入本地时与本地 R181（Loomy 502 容错）撞号，
+  按 R123 纪律顺延为 **R184**；`AGENTS.md` 索引/范围标记、`docs/接口参考.md`、`README.md` 同步改号。
+
+## 验证
+
+- `go build ./...`、`go vet ./...` 全绿；`go test ./...` 全通过（Windows 下 `TestCreditAutoRefreshSurvivesFailure`
+  偶发 TempDir 清理竞态，单独重跑与 `./internal/app` 整包重跑均通过，属既有 flake）。
+- 回归：`internal/upstream/asr_test.go` 6 例 + `internal/server/handler_audio_test.go` 10 例；
+  变异验证 2 处（去掉 `penalizeAudio` 调用 / 去掉头转义）均实测变红。
+- **上游请求纪律（§0.1）**：本轮合入未新增任何真实上游请求（端到端验证为 PR 作者的既有记录）。
