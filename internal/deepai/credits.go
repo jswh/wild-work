@@ -175,7 +175,7 @@ func (c *Client) FetchModelPricing(a *auth.Auth) ([]provider.ModelPricing, error
 		if s.theos == 0 {
 			p.Note = "Free"
 		} else {
-			p.Note = fmt.Sprintf("%d Theos/次", s.theos)
+			p.Note = fmt.Sprintf("%g Theos/次", s.theos)
 		}
 		out = append(out, p)
 	}

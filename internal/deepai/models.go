@@ -16,58 +16,65 @@ import (
 
 // 静态模型目录（编译期快照）。
 //
-// 取值依据：上游 `/models` 的 2026-11-27 快照（车道 8）+ 同日全量模型指纹记录。
+// 取值依据：上游目录的 2026-12-16 快照（车道 10、客户端 0.3.60，33 个在线模型），
+// 逐字段对照参考实现 DeepAICode2API docs/models.md 同日导出表；变更轨迹见其
+// changes 条目 118–130（31→32→33 / 改价 / 下线）。2026-12-18 同步（task #28）。
 // 逐字段口径（**不编造**，R49）：
-//   - `ContextWindow`：目录声明值——除 `glyph-cluster`（256,000，260k 会被上游硬拒）
-//     与 `claude-haiku-5-5`（95,000）外，全目录都是 320,000；
-//   - `MaxTokens`：仅两处有实测/目录证据（`glm-5.3-flash` 131,072、
-//     `claude-haiku-5-5` 64,000）。其余 25 个**留 0（未声明）**——不知道就不填，
-//     填一个猜的值会让客户端按错误上限组请求；
-//   - `SupportsImages`：目录里 `input` 含 image 的 23 个；纯文本仅 5 个
-//     （`deepai-cyber` / `glm-5.3` / `glyph-cluster` / `solar-mini-4` / `minimax-m3`）；
+//   - `ContextWindow`：目录声明值——除 `glyph-cluster`（256,000）、
+//     `claude-haiku-5-5`（95,000）、`muse-ember`（标称 1,048,576，实测仍 320k）外
+//     全目录都是 320,000；
+//   - `MaxTokens`：12-16 目录已逐条声明（早前「未声明留 0」的字段现在全有值），
+//     按目录值逐条录入；
+//   - `SupportsImages`：纯文本 5 个（`deepai-cyber` / `ergo-1.0` / `glm-5.3` /
+//     `glyph-cluster` / `minimax-m3`），其余 `input` 含 image；
 //   - `SupportsTools`：全目录 true（桌面端每个对话请求都带 `tools`，上游回标准
 //     OpenAI 形状的 `tool_calls` + `finish_reason: tool_calls`）；
-//   - `SupportsReasoning`：只标**有证据**的三个（`glm-5.3-flash` 是桌面端默认条目的
-//     `reasoning:true`；`deepai-cyber` / `muse-ember` 在桌面端 `thinkingLevelMap` 里
-//     暴露档位，且 2026-11-15 实测六档全收）。其余模型是否支持思考**未取证**，
-//     故不声明——票 02 的动态目录会带上游的真实标注。
+//   - `SupportsReasoning`：12-16 目录已全目录声明 `reasoning:true`（参考实现
+//     models.md 说明节），逐条标 true。
 //
 // 为什么还要这张快照：目录是渠道维度的、且可能拿不到（无账号 / 网络 / 5xx / 空目录）。
 // 没有兜底表时整条渠道会从面板消失；有它则最坏情况是「列出一份陈旧但可用的清单」。
 // `FetchModels` 是「先拉上游、失败回退本表」，本表是唯一兜底真源。
 //
-// `gpt-6-astra`（`api=openai-responses`，付费 50）**不在表内**：它只认 `/responses`
-// 端点，本仓不实现该端点，列出来会让客户端拿到必然 400 的模型 id（剔除逻辑见票 02）。
+// `gpt-6.3-astra`（`api=openai-responses`，付费 40，2026-12-15 替代下线的 `gpt-6.2-astra`）
+// **不在表内**：它只认 `/responses` 端点，本仓不实现该端点，列出来会让客户端拿到
+// 必然 400 的模型 id（剔除逻辑见票 02）。同理剔除了前任 `gpt-6-astra`。
 var staticCatalogSeeds = []modelSeed{
-	// 免费 12（theosPerRequest "0"）
+	// 免费 11（theosPerRequest "0"）
+	{id: "claude-haiku-5-5", ctx: 95000, max: 64000, img: true, reason: true, theos: 0},
+	{id: "deepai-cyber", ctx: 320000, max: 131072, reason: true, theos: 0},
+	{id: "deepseek-v4.1-flash", ctx: 320000, max: 131072, img: true, reason: true, theos: 0},
 	{id: "glm-5.3-flash", ctx: 320000, max: 131072, img: true, reason: true, theos: 0},
-	{id: "deepseek-v4.1-flash", ctx: 320000, img: true, theos: 0},
-	{id: "mimo-2.6-flash", ctx: 320000, img: true, theos: 0},
-	{id: "qwen-3.8-flash", ctx: 320000, img: true, theos: 0},
-	{id: "minimax-m3.1-flash", ctx: 320000, img: true, theos: 0},
-	{id: "muse-ember", ctx: 320000, img: true, reason: true, theos: 0},
-	{id: "solar-mini-4", ctx: 320000, theos: 0},
-	{id: "gpt-6-luna", ctx: 320000, img: true, theos: 0},
-	{id: "claude-haiku-5-5", ctx: 95000, max: 64000, img: true, theos: 0},
-	{id: "mimo-2.6-pro", ctx: 320000, img: true, theos: 0},
-	{id: "glyph-cluster", ctx: 256000, theos: 0},
-	{id: "deepai-cyber", ctx: 320000, reason: true, theos: 0},
-	// 付费 16（按 theosPerRequest 升序）
-	{id: "minimax-m3", ctx: 320000, theos: 1},
-	{id: "glm-5.3", ctx: 320000, theos: 1},
-	{id: "kimi-k3", ctx: 320000, img: true, theos: 1},
-	{id: "kimi-k3.1-pro", ctx: 320000, img: true, theos: 2},
-	{id: "gpt-6.1-terra", ctx: 320000, img: true, theos: 2},
-	{id: "muse-spark-1.3", ctx: 320000, img: true, theos: 2},
-	{id: "gemini-4-hydrogen", ctx: 320000, img: true, theos: 2},
-	{id: "gpt-6.1-sol", ctx: 320000, img: true, theos: 4},
-	{id: "gemini-4-argon", ctx: 320000, img: true, theos: 4},
-	{id: "gemini-4-carbon", ctx: 320000, img: true, theos: 4},
-	{id: "claude-sonnet-5-5", ctx: 320000, img: true, theos: 10},
-	{id: "claude-opus-5-5", ctx: 320000, img: true, theos: 20},
-	{id: "muse-wonder", ctx: 320000, img: true, theos: 20},
-	{id: "qwen-3.8-max-prime", ctx: 320000, img: true, theos: 20},
-	{id: "claude-fable-5-2", ctx: 320000, img: true, theos: 30},
+	{id: "glyph-cluster", ctx: 256000, max: 131072, reason: true, theos: 0},
+	{id: "gpt-6-luna", ctx: 320000, max: 128000, img: true, reason: true, theos: 0},
+	{id: "inkling-2-mini", ctx: 320000, max: 131072, img: true, reason: true, theos: 0},
+	{id: "mimo-2.6-flash", ctx: 320000, max: 131072, img: true, reason: true, theos: 0},
+	{id: "minimax-m3.1-flash", ctx: 320000, max: 131072, img: true, reason: true, theos: 0},
+	{id: "muse-ember", ctx: 1048576, max: 131072, img: true, reason: true, theos: 0},
+	{id: "qwen-4-35b-a3b", ctx: 320000, max: 262144, img: true, reason: true, theos: 0},
+
+	// 付费 21（按 theosPerRequest 升序）
+	{id: "deepseek-v4.1-flash-1214", ctx: 320000, max: 131072, img: true, reason: true, theos: 0.1},
+	{id: "mimo-2.6-pro", ctx: 320000, max: 131072, img: true, reason: true, theos: 1},
+	{id: "deepseek-v4.1-flash-fast", ctx: 320000, max: 131072, img: true, reason: true, theos: 2},
+	{id: "ergo-1.0", ctx: 320000, max: 131072, reason: true, theos: 2},
+	{id: "minimax-m3", ctx: 320000, max: 131000, reason: true, theos: 2},
+	{id: "glm-5.3", ctx: 320000, max: 131072, reason: true, theos: 3},
+	{id: "kimi-k3", ctx: 320000, max: 131072, img: true, reason: true, theos: 3},
+	{id: "kimi-k3.1-pro", ctx: 320000, max: 131072, img: true, reason: true, theos: 3},
+	{id: "minimax-m4", ctx: 320000, max: 131072, img: true, reason: true, theos: 3},
+	{id: "step-5", ctx: 320000, max: 64000, img: true, reason: true, theos: 3},
+	{id: "glm-5.4", ctx: 320000, max: 128000, img: true, reason: true, theos: 4},
+	{id: "muse-spark-1.3", ctx: 320000, max: 131072, img: true, reason: true, theos: 6},
+	{id: "gemini-4-hydrogen", ctx: 320000, max: 131072, img: true, reason: true, theos: 8},
+	{id: "claude-sonnet-5-5", ctx: 320000, max: 64000, img: true, reason: true, theos: 10},
+	{id: "gemini-4-carbon", ctx: 320000, max: 131072, img: true, reason: true, theos: 10},
+	{id: "gpt-6.2-sol", ctx: 320000, max: 128000, img: true, reason: true, theos: 10},
+	{id: "gemini-4-neon", ctx: 320000, max: 131072, img: true, reason: true, theos: 12},
+	{id: "claude-opus-5-5", ctx: 320000, max: 64000, img: true, reason: true, theos: 15},
+	{id: "muse-wonder", ctx: 320000, max: 131072, img: true, reason: true, theos: 15},
+	{id: "qwen-3.8-max-prime", ctx: 320000, max: 131072, img: true, reason: true, theos: 15},
+	{id: "claude-fable-5-2", ctx: 320000, max: 64000, img: true, reason: true, theos: 20},
 }
 
 var staticCatalog = buildCatalog(staticCatalogSeeds)
@@ -79,7 +86,7 @@ type modelSeed struct {
 	max    int64
 	img    bool
 	reason bool
-	theos  int // theosPerRequest：每次请求单价，0=免费
+	theos  float64 // theosPerRequest：每次请求单价（上游 2026-12 起有小数价 0.1），0=免费
 }
 
 func buildCatalog(seeds []modelSeed) []provider.ModelInfo {
@@ -246,7 +253,7 @@ func hasModality(input []string, want string) bool {
 	return false
 }
 
-// snapshotFallback 记录「为什么走了快照」并返回编译快照（27 条）。
+// snapshotFallback 记录「为什么走了快照」并返回编译快照（32 条）。
 //
 // 不挂在 Client 上：它不需要任何客户端状态（纯日志 + 快照），挂上去只会让人以为
 // 「换个 Client 就会换一份快照」。

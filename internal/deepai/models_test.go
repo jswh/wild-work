@@ -14,8 +14,8 @@ import (
 
 func TestStaticCatalogShape(t *testing.T) {
 	catalog := StaticModels()
-	if len(catalog) != 27 {
-		t.Fatalf("目录条目=%d，期望 27（上游 28 个里剔除 responses-only 的 gpt-6-astra）", len(catalog))
+	if len(catalog) != 32 {
+		t.Fatalf("目录条目=%d，期望 32（上游 2026-12-16 快照 33 个里剔除 responses-only 的 gpt-6.3-astra）", len(catalog))
 	}
 	byID := map[string]providerModel{}
 	for _, m := range catalog {
@@ -36,6 +36,20 @@ func TestStaticCatalogShape(t *testing.T) {
 	if _, ok := byID["gpt-6-astra"]; ok {
 		t.Fatal("gpt-6-astra 只认 /responses，本仓不实现该端点 ⇒ 不得出现在目录里")
 	}
+	if _, ok := byID["gpt-6.3-astra"]; ok {
+		t.Fatal("gpt-6.3-astra 只认 /responses（2026-12-15 替代 gpt-6.2-astra），本仓不实现该端点 ⇒ 不得出现在目录里")
+	}
+	// 12-16 快照新增/下线抽查。
+	for _, id := range []string{"inkling-2-mini", "qwen-4-35b-a3b", "deepseek-v4.1-flash-1214"} {
+		if _, ok := byID[id]; !ok {
+			t.Fatalf("%s 是 2026-12 快照新增模型，必须在目录里", id)
+		}
+	}
+	for _, id := range []string{"qwen-3.8-flash", "solar-mini-4", "gpt-6.1-terra", "gpt-6.1-sol", "gemini-4-argon"} {
+		if _, ok := byID[id]; ok {
+			t.Fatalf("%s 已被上游下线，不得再在快照里", id)
+		}
+	}
 	// 有证据的字段值抽查。
 	if got := byID["glm-5.3-flash"]; got.ctx != 320000 || got.max != 131072 || !got.img || !got.reason {
 		t.Fatalf("glm-5.3-flash=%+v，期望 320000/131072/图片/思考", got)
@@ -46,21 +60,27 @@ func TestStaticCatalogShape(t *testing.T) {
 	if got := byID["claude-haiku-5-5"]; got.ctx != 95000 || got.max != 64000 {
 		t.Fatalf("claude-haiku-5-5=%+v，期望 95000/64000", got)
 	}
+	if got := byID["muse-ember"]; got.ctx != 1048576 {
+		t.Fatalf("muse-ember ctx=%d，期望目录标称 1048576（12-09 起标称抬档，实测仍 320k 是上游侧问题）", got.ctx)
+	}
+	if got := byID["qwen-4-35b-a3b"]; got.max != 262144 {
+		t.Fatalf("qwen-4-35b-a3b max=%d，期望目录声明 262144", got.max)
+	}
 	// 纯文本五个。
-	for _, id := range []string{"deepai-cyber", "glm-5.3", "glyph-cluster", "solar-mini-4", "minimax-m3"} {
+	for _, id := range []string{"deepai-cyber", "glm-5.3", "glyph-cluster", "ergo-1.0", "minimax-m3"} {
 		if byID[id].img {
 			t.Fatalf("%s 是纯文本模型，不得声明图片能力", id)
 		}
 	}
-	// 未取证的思考能力不得声明。
-	for _, id := range []string{"kimi-k3", "gpt-6.1-sol", "deepseek-v4.1-flash"} {
-		if byID[id].reason {
-			t.Fatalf("%s 的思考能力未取证，不得声明（R49）", id)
+	// 12-16 目录已全目录声明 reasoning（参考实现 models.md 说明节），逐条应标 true。
+	for _, id := range []string{"kimi-k3", "gpt-6.2-sol", "deepseek-v4.1-flash", "inkling-2-mini"} {
+		if !byID[id].reason {
+			t.Fatalf("%s 目录已声明思考能力，必须标 true（R49 以目录声明为据）", id)
 		}
 	}
-	// 未取证的输出上限必须留 0（不编造）。
-	if got := byID["kimi-k3"]; got.max != 0 {
-		t.Fatalf("kimi-k3 maxTokens=%d，未取证必须留 0", got.max)
+	// 目录已逐条声明输出上限，不得留 0。
+	if got := byID["kimi-k3"]; got.max != 131072 {
+		t.Fatalf("kimi-k3 maxTokens=%d，期望目录声明 131072", got.max)
 	}
 }
 
@@ -225,7 +245,7 @@ func TestFetchModelsParsesAndSkipsResponsesOnly(t *testing.T) {
 	}
 }
 
-// TestFetchModelsFallsBackToSnapshot 非账号维度的失败一律退回编译快照（27 条）并留日志。
+// TestFetchModelsFallsBackToSnapshot 非账号维度的失败一律退回编译快照（32 条）并留日志。
 func TestFetchModelsFallsBackToSnapshot(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -249,8 +269,8 @@ func TestFetchModelsFallsBackToSnapshot(t *testing.T) {
 				t.Fatalf("%s: 非账号维度失败不得报错（交由快照兜底），实际 %v", c2.name, err)
 			}
 		})
-		if len(ms) != 27 {
-			t.Fatalf("%s: 快照条目=%d，期望 27", c2.name, len(ms))
+		if len(ms) != 32 {
+			t.Fatalf("%s: 快照条目=%d，期望 32", c2.name, len(ms))
 		}
 		if !strings.Contains(logs, "deepai models: fallback to snapshot reason=") {
 			t.Fatalf("%s: 兜底必须留日志，实际：\n%s", c2.name, logs)
@@ -270,7 +290,7 @@ func TestFetchModelsNetworkErrorFallsBack(t *testing.T) {
 			t.Fatalf("网络失败应交由快照兜底，实际 %v", err)
 		}
 	})
-	if len(ms) != 27 || !strings.Contains(logs, "reason=network") {
+	if len(ms) != 32 || !strings.Contains(logs, "reason=network") {
 		t.Fatalf("网络失败未走快照：n=%d logs=%s", len(ms), logs)
 	}
 }
