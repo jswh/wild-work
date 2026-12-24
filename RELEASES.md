@@ -4521,3 +4521,42 @@ ledger/stats 文件，而 `App.Close()` 原先不等它收尾 —— Windows 上
 - 回归：`internal/upstream/asr_test.go` 6 例 + `internal/server/handler_audio_test.go` 10 例；
   变异验证 2 处（去掉 `penalizeAudio` 调用 / 去掉头转义）均实测变红。
 - **上游请求纪律（§0.1）**：本轮合入未新增任何真实上游请求（端到端验证为 PR 作者的既有记录）。
+
+---
+
+# wild-work v2.15.4
+
+> **本版仅提供 Windows amd64、Linux amd64 / arm64 预编译包；暂不提供 macOS 安装包。**
+> GitHub 托管 macOS runner 连续多轮未能分配，任务在运行构建步骤之前即被取消。
+> macOS 用户请在本机安装 Go 1.25 和 Xcode Command Line Tools，从本版源码自行构建：
+> `CGO_ENABLED=1 GOOS=darwin GOARCH=$(go env GOARCH) go build -o wild-work ./cmd/wild-work`。
+> 需要 `.app` / `.dmg` 时，再运行 `ARCH=$(go env GOARCH) bash build/macos/build-app.sh`；
+> 命令行二进制可直接使用，图形桌面部署请以 `.app` 运行（托盘需要原生 Mach-O 主程序）。
+
+## 新增
+
+- **`/v1/models` 追加语音转写模型 `workbuddy/workbuddy-asr`**（合入 PR #250，作者 C3H3-AI）。
+  对「已接入账号 且 上游实现了 `provider.AudioTranscriber`」的渠道（当前仅 workbuddy）
+  在模型清单末尾补一条 `workbuddy/workbuddy-asr`，带 `capabilities:["audio_transcription"]` 标记；
+  出现条件与其它模型同口径（无账号不出现），不受目录缓存与模型过滤影响；不声明未声明的上下文/输出能力（R49）。
+
+## 评审补修
+
+- `handler_audio.go` 省略 `model` 时的默认值改为复用 `defaultASRModelID` 常量（与 `/v1/models` 条目同源，避免两处字面量漂移）。
+- `AGENTS.md` / `docs/决议项.md` 的 R185 回归用例数由 4 修正为 5（补登「模型过滤不摘掉 ASR 条目」）。
+
+## 已知限制
+
+- `capabilities` 仅作为 ASR 条目的用途标记（非 OpenAI 官方字段，其它模型条目统一用 `architecture`）。
+- 模型 ID 沿用 `workbuddy-asr`，目前仅 workbuddy 实现语音转写。
+
+## 决策记账（R185，上游原文编号 R182）
+
+- 新增决议项（`/v1/models` 追加语音转写模型），文档同步：上游登记为 R182，合入本地时与本地 R182（DeepAI 签到环升级）撞号，
+  按 R123 纪律顺延为 **R185**；`AGENTS.md` 索引/范围标记、`docs/接口参考.md`、`README.md` 同步改号。
+
+## 验证
+
+- `go build ./...`、`go vet ./...`、`go test ./...` 全通过；`node scripts/ui-static-check.mjs` 通过。
+- 回归：`internal/server/handler_models_audio_test.go` 5 例。
+- **上游请求纪律（§0.1）**：本轮未新增任何真实上游请求。
