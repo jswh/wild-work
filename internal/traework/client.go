@@ -311,6 +311,12 @@ func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
 				log.Printf("traework skip custom model: %s", name)
 				continue
 			}
+			// 跳过会员专享模型（owner 12-27 令）：套餐白名单不含 0 的模型免费账号调用必
+			// 1005 权益不足（实测 glm-5.4），列入目录只会误导调用方。解析失败照旧放行。
+			if ok, allowed := cfg.freeIdentityAllowedOf(); ok && !allowed {
+				log.Printf("traework skip paid model: %s", name)
+				continue
+			}
 			seen[name] = true
 			recordModelFunc(name, fn)
 			ctx, maxTok, images, fromAPI := cfg.metaOf()
@@ -371,12 +377,51 @@ func (c *Client) fetchModelsForPool(a *auth.Auth, function string) ([]poolEntry,
 type poolEntry struct {
 	ConfigName    string          `json:"config_name"`
 	ContextWindow json.RawMessage `json:"context_window_tokens"` // 形状 {"dev":n,"max":n}
+	// DisplayContactConfig 套餐/商业信息（上游是 JSON **字符串**），内含
+	// access.data.identity_list —— 套餐身份白名单（实测 2026-12-27，78 条全带）：
+	// 含 0 = 免费档身份可用；不含 0 = 会员专享，免费账号调用必 1005 权益不足
+	//（实测 glm-5.4/kimi-k3.1-pro 系/minimax-m4-highspeed/qwen4-max 六个白名单不含 0）。
+	// 解析失败一律放行：宁多勿错杀（同 qodercn.parseContextConfig 的容错口径）。
+	DisplayContactConfig string          `json:"display_contact_config"`
 	DisplayConfig struct {
 		DisplayName   string `json:"display_name"`
 		IsCustomModel bool   `json:"is_custom_model"` // 自定义模型（第三方代理）需额外授权
 		Multimodal    bool   `json:"multimodal"`      // 图像输入能力（上游声明）
 	} `json:"display_config"`
 	ModelDetailList json.RawMessage `json:"model_detail_list"` // 形状 [{"max_tokens":n},...]
+}
+
+// freeIdentityAllowedOf 报告该条目的套餐白名单是否对免费档身份（identity 0）开放。
+//
+// ok=false：display_contact_config 缺失/非 JSON/形状突变 —— 不推断，调用方照旧放行；
+// ok=true：allowed=白名单含 0（免费可用）。白名单为空数组视为不开放（上游把权限收走）。
+func (e *poolEntry) freeIdentityAllowedOf() (ok, allowed bool) {
+	if e.DisplayContactConfig == "" {
+		return false, false
+	}
+	var c struct {
+		Access struct {
+			Data struct {
+				IdentityList []int64 `json:"identity_list"`
+			} `json:"data"`
+		} `json:"access"`
+	}
+	if json.Unmarshal([]byte(e.DisplayContactConfig), &c) != nil {
+		return false, false
+	}
+	id := c.Access.Data.IdentityList
+	if id == nil {
+		return false, false // access.data.identity_list 缺失：不推断，放行
+	}
+	if len(id) == 0 {
+		return true, false // 显式空数组：上游把权限收走
+	}
+	for _, v := range id {
+		if v == 0 {
+			return true, true
+		}
+	}
+	return true, false
 }
 
 // metaOf 把上游池条目的元数据折算为 ModelInfo 的容量/能力字段。

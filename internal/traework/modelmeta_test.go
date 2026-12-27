@@ -117,3 +117,42 @@ func TestFetchModelsToleratesMetaShapeDrift(t *testing.T) {
 		t.Errorf("meta-null 应全部不填: %+v", m)
 	}
 }
+
+// TestFetchModelsFiltersPaidModels 会员专享模型（套餐白名单 identity_list 不含 0）
+// 必须从目录剔除（owner 12-27 令，实测 glm-5.4 免费账号调用必 1005）；白名单含 0、
+// 字段缺失、以及 display_contact_config 非 JSON/形状突变的条目照旧放行（宁多勿错杀）。
+func TestFetchModelsFiltersPaidModels(t *testing.T) {
+	workList := `{"config_info_list":[
+		{"config_name":"free-model","display_config":{"display_name":"F"},
+		 "display_contact_config":"{\"access\":{\"data\":{\"identity_list\":[0,5,1]}}}"},
+		{"config_name":"glm-5.4","display_config":{"display_name":"Paid"},
+		 "display_contact_config":"{\"access\":{\"data\":{\"identity_list\":[5,1,2,3,100]}}}"},
+		{"config_name":"empty-whitelist","display_config":{"display_name":"E"},
+		 "display_contact_config":"{\"access\":{\"data\":{\"identity_list\":[]}}}"},
+		{"config_name":"no-contact-config","display_config":{"display_name":"N"}},
+		{"config_name":"bad-contact-config","display_config":{"display_name":"B"},
+		 "display_contact_config":"not-json"},
+		{"config_name":"whitelist-missing","display_config":{"display_name":"W"},
+		 "display_contact_config":"{\"other\":1}"}]}`
+	srv := serveWorkPool(t, workList)
+
+	c := New()
+	c.HTTP = srv.Client()
+	c.AgentHost = srv.URL
+
+	out, err := c.FetchModels(&auth.Auth{AccessToken: "at"})
+	if err != nil {
+		t.Fatalf("FetchModels: %v", err)
+	}
+	got := byID(out)
+	for _, id := range []string{"glm-5.4", "empty-whitelist"} {
+		if _, ok := got[id]; ok {
+			t.Fatalf("会员专享模型 %q 未被剔除", id)
+		}
+	}
+	for _, id := range []string{"free-model", "no-contact-config", "bad-contact-config", "whitelist-missing"} {
+		if _, ok := got[id]; !ok {
+			t.Fatalf("应放行的模型 %q 被误删", id)
+		}
+	}
+}
