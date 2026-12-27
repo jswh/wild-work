@@ -317,6 +317,11 @@ func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
 				log.Printf("traework skip paid model: %s", name)
 				continue
 			}
+			// 跳过内部/系统模型（owner 12-27 批准名单，见 internalModelBlacklist）。
+			if internalModelBlacklist[name] {
+				log.Printf("traework skip internal model: %s", name)
+				continue
+			}
 			seen[name] = true
 			recordModelFunc(name, fn)
 			ctx, maxTok, images, fromAPI := cfg.metaOf()
@@ -382,8 +387,8 @@ type poolEntry struct {
 	// 含 0 = 免费档身份可用；不含 0 = 会员专享，免费账号调用必 1005 权益不足
 	//（实测 glm-5.4/kimi-k3.1-pro 系/minimax-m4-highspeed/qwen4-max 六个白名单不含 0）。
 	// 解析失败一律放行：宁多勿错杀（同 qodercn.parseContextConfig 的容错口径）。
-	DisplayContactConfig string          `json:"display_contact_config"`
-	DisplayConfig struct {
+	DisplayContactConfig string `json:"display_contact_config"`
+	DisplayConfig        struct {
 		DisplayName   string `json:"display_name"`
 		IsCustomModel bool   `json:"is_custom_model"` // 自定义模型（第三方代理）需额外授权
 		Multimodal    bool   `json:"multimodal"`      // 图像输入能力（上游声明）
@@ -392,7 +397,6 @@ type poolEntry struct {
 }
 
 // freeIdentityAllowedOf 报告该条目的套餐白名单是否对免费档身份（identity 0）开放。
-//
 // ok=false：display_contact_config 缺失/非 JSON/形状突变 —— 不推断，调用方照旧放行；
 // ok=true：allowed=白名单含 0（免费可用）。白名单为空数组视为不开放（上游把权限收走）。
 func (e *poolEntry) freeIdentityAllowedOf() (ok, allowed bool) {
@@ -422,6 +426,21 @@ func (e *poolEntry) freeIdentityAllowedOf() (ok, allowed bool) {
 		}
 	}
 	return true, false
+}
+
+// internalModelBlacklist 内部/系统模型黑名单（owner 12-27 批准名单）：会话标题/摘要、
+// 输入优化、子代理、advisor 内部路由等 Trae 自用模型，对反代用户无意义且占目录。
+// 上游无可用类别字段可自动判（model_capability 只有三类且内部混在其中、
+// is_invisible_to_user 会误伤主力模型），只能静态维护；上游新增内部模型需手工补。
+// 注意 *-auto 系（kimi-k3-auto 等）不在此列：真实模型，可能有直呼场景。
+var internalModelBlacklist = map[string]bool{
+	"summary": true, "title_generation": true, "input_optimization": true,
+	"aquila": true, "sagitta": true,
+	"browser_use_subagent": true, "computer_use_subagent": true,
+	"explore_sub_agent_v2": true, "file_search_agent": true,
+	"doubao-for-auto": true, "search_agent_qwen_fast": true, "search_agent_qwen_fast-0710": true,
+	"glm-5.1_advisor": true, "glm-5.2_advisor_default": true, "glm-5.2_advisor_doubao": true,
+	"Doubao_1_6": true, "seed-code-pro-0430": true, "step-5-preview": true,
 }
 
 // metaOf 把上游池条目的元数据折算为 ModelInfo 的容量/能力字段。

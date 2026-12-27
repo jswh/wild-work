@@ -4,8 +4,10 @@ package traework
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"wild-work/internal/auth"
@@ -153,6 +155,40 @@ func TestFetchModelsFiltersPaidModels(t *testing.T) {
 	for _, id := range []string{"free-model", "no-contact-config", "bad-contact-config", "whitelist-missing"} {
 		if _, ok := got[id]; !ok {
 			t.Fatalf("应放行的模型 %q 被误删", id)
+		}
+	}
+}
+
+// TestFetchModelsFiltersInternalModels 内部/系统模型黑名单（owner 12-27 批准名单）
+// 必须从目录剔除；黑名单外的模型（含 *-auto 系）不受影响。
+func TestFetchModelsFiltersInternalModels(t *testing.T) {
+	names := make([]string, 0, len(internalModelBlacklist)+2)
+	for id := range internalModelBlacklist {
+		names = append(names, fmt.Sprintf(`{"config_name":%q,"display_config":{"display_name":%q}}`, id, id))
+	}
+	names = append(names,
+		`{"config_name":"glm-5.2","display_config":{"display_name":"keep-me"}}`,
+		`{"config_name":"kimi-k3-auto","display_config":{"display_name":"auto-kept"}}`)
+	workList := `{"config_info_list":[` + strings.Join(names, ",") + `]}`
+	srv := serveWorkPool(t, workList)
+
+	c := New()
+	c.HTTP = srv.Client()
+	c.AgentHost = srv.URL
+
+	out, err := c.FetchModels(&auth.Auth{AccessToken: "at"})
+	if err != nil {
+		t.Fatalf("FetchModels: %v", err)
+	}
+	got := byID(out)
+	for id := range internalModelBlacklist {
+		if _, ok := got[id]; ok {
+			t.Fatalf("内部模型 %q 未被剔除", id)
+		}
+	}
+	for _, id := range []string{"glm-5.2", "kimi-k3-auto"} {
+		if _, ok := got[id]; !ok {
+			t.Fatalf("黑名单外模型 %q 被误删", id)
 		}
 	}
 }
