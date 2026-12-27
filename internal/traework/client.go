@@ -203,12 +203,24 @@ func normalizeExpiresAt(v int64) int64 {
 	return v
 }
 
+// ChatStream 走 create_agent_task（agent-v3）官方客户端协议：加密体 + X-Helios/X-Medusa
+// SDK 头，上游 agent SSE 由 xlateAgentStream 实时转译回 SOLO 事件流（返回给调用方的
+// rc 已是 SOLO 口径，Stream/Aggregate 零感知）。旧 llm_utils_chat 明文端点自
+// 2026-12-23 起被上游端点级封禁（403 access_rejected [U002]），见 agenttask.go 头注释。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
-	req, err := http.NewRequest(http.MethodPost, c.agentBase()+EpChat, bytes.NewReader(PrepareBody(body, c.Function)))
+	plain := BuildAgentTaskBody(body, c.Function, a.UID, a.JWT(), a.DeviceID, time.Now())
+	if plain == nil {
+		return nil, 0, nil, fmt.Errorf("traework: agent task body build failed (empty messages?)")
+	}
+	sealed, pin, at, serr := sealAgentBody(plain, time.Now())
+	if serr != nil {
+		return nil, 0, nil, serr
+	}
+	req, err := http.NewRequest(http.MethodPost, c.agentBase()+EpAgentTask, strings.NewReader(sealed))
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	SOLOHeaders(req, a, true)
+	AgentTaskHeaders(req, a, pin, at)
 	req, cancel := idle.WithCancel(req)
 	hc := c.HTTP
 	if c.StreamHTTP != nil {
@@ -228,8 +240,42 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 		log.Printf("traework chat_stream uid=%s: upstream %d %s body=%s", a.UID, resp.StatusCode, kind, truncate(string(raw), 200))
 		return nil, resp.StatusCode, raw, nil
 	}
+	// 转译 goroutine：上游 agent SSE → SOLO SSE（pipe 给调用方）。
+	declared := agentDeclaredTools(body)
+	pr, pw := io.Pipe()
+	go func() {
+		xerr := xlateAgentStream(resp.Body, pw, declared)
+		_ = resp.Body.Close()
+		_ = pw.CloseWithError(xerr) // xerr==nil 时正常关管道
+		cancel()
+	}()
 	// 成功分支：cancel 所有权交给 idle.Monitor（其 Close 会 cancel；静默超时也会 cancel）。
-	return idle.Monitor(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
+	return idle.Monitor(pr, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
+}
+
+// agentDeclaredTools 从客户端原始 OpenAI 请求体抽已声明工具名集（剥 client_ 前缀与
+// run_mcp 解包的判据）。
+func agentDeclaredTools(src []byte) map[string]bool {
+	var obj map[string]any
+	if json.Unmarshal(src, &obj) != nil {
+		return map[string]bool{}
+	}
+	list, _ := obj["tools"].([]any)
+	out := map[string]bool{}
+	for _, item := range list {
+		t, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		fn, ok := t["function"].(map[string]any)
+		if !ok {
+			fn = t
+		}
+		if name, _ := fn["name"].(string); name != "" {
+			out[name] = true
+		}
+	}
+	return out
 }
 
 func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
