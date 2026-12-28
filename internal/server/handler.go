@@ -1170,6 +1170,27 @@ rotationLoop:
 		if terr != nil {
 			lastErr = terr
 			h.stickyClear(rt)
+			// 渠道级不可用（如 workbuddyai 缺 X-Device-Token）：**不是**传输层错误 ——
+			// 请求根本没发出去，错误由渠道客户端本地构造（*provider.Error 带
+			// ErrChannelUnavailable）。它同样不换号、不罚号、不冷却，但**必须换渠道**：
+			// 直接 502 透传会把整条渠道打死（12-28 实测 workbuddyai/* 全 502）。
+			// 所以在此分流：置 lastKind 后退出轮转，交回调用方按降级链换备胎。
+			//
+			// ⚠️ 这条分支在 status>=400 的 kind switch **之前**：渠道级错误走 err
+			// 返回而非 HTTP 状态码，不在这里拦就会落进下面的传输层 502 出口，
+			// switch 里再补 case 也永远走不到（2026-12-28 审 8deba59 发现的实缺陷）。
+			var ce *provider.Error
+			if errors.As(terr, &ce) && ce.Kind == provider.ErrChannelUnavailable {
+				log.Printf("upstream channel unavailable platform=%s uid=%s model=%s err=%v（渠道级不可用：不罚号、不轮换，交降级链换备胎）",
+					rt.Kind, acct.UID, model, truncateBody([]byte(terr.Error())))
+				// lastStatus 必须 > 0：serveRotation 的耗尽出口靠它区分「有上游错误待透传」
+				// 与「渠道没账号可用」两条路（lastStatus==0 会落进 503 引导分支，
+				// 那样就绕过了调用方的 fallbackWorthy 判定）。
+				lastStatus = http.StatusServiceUnavailable
+				lastBody = []byte(terr.Error())
+				lastKind = ce.Kind
+				break rotationLoop
+			}
 			// 传输层错误（连接超时 / 拒连 / 等响应头超时）：同一渠道所有账号打的是**同一个
 			// host**，网络层故障与账号无关 ⇒ 换号必然撞同一面墙，而且单次可长达 120s。
 			// 直接 502 把重试交给客户端（原逻辑：多号渠道轮 3 次 = 最长 6 分钟白等）。
