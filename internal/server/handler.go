@@ -887,7 +887,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// agent 读 chunk.model / resp.model 即可感知实际执行模型）。
 	var fbApplied string
 	// skipSameChannel=false：入口降级不限制渠道（见请求内重入点的理由）。
-	fbID, primaryAvail := h.pickModelFallback(rt, model, false)
+	fbID, primaryAvail := h.pickModelFallback(rt, model, false, false)
 	// 口径说明：降级期间 ledger/stats 的 token 流水按**实际执行模型**记账
 	// （statRow.Model、AddUsage(acctModel)、ledgerModelOf(acctModel)）——谁实际工作、
 	// 谁实际消耗 token/积分，就记在谁名下（2026-10-16 口径变更，推翻原「按客户端
@@ -997,7 +997,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 「1 个模型格子」缩到「0，整号对所有模型下线」。
 			// 入口降级不设此限：那里「该模型已全冷」是既有事实，换同渠道兄弟模型
 			// 正是降级链配置的本意（上游配额按模型计，模型 A 冷不代表模型 B 冷）。
-			if fb2, _ := h.pickModelFallback(rt, model, true); fb2 != "" {
+			// 渠道级不可用：账号健康但渠道整体不可用 ⇒ 必须强制找备胎（force=true）；
+			// 其余错误按容量判定（force=false，保持原语义）。
+			fbForce := res.lastKind == provider.ErrChannelUnavailable
+			if fb2, _ := h.pickModelFallback(rt, model, true, fbForce); fb2 != "" {
 				if rt2, m2, err2 := h.runtimeForModel(fb2); err2 == nil {
 					nb, err3 := rewriteModel(body, m2)
 					if err3 == nil {
@@ -1822,14 +1825,23 @@ func modelHasCapacity(rt *Runtime, model string) bool {
 // ② 整渠道无健康账号。仅面板事件记账受影响，但谎报会令「持续时长」失真。
 // 未配置规则时不做探测（守住「正常路由零开销」）：此时不会新增事件，
 // 代价是删规则后残留的进行中事件不会自动关闭（环形 200 条自然淘汰，重启即清）。
-func (h *Handler) pickModelFallback(rt *Runtime, model string, skipSameChannel bool) (string, bool) {
+// force：忽略「原模型仍有容量」的早退，强制遍历降级链找备胎。
+//
+// 用于渠道级不可用（ErrChannelUnavailable）场景：账号健康但整条渠道不可用
+// （如缺 device_token），此时 modelHasCapacity 为真，早退会让降级链不触发。
+func (h *Handler) pickModelFallback(rt *Runtime, model string, skipSameChannel bool, force bool) (string, bool) {
 	h.fbMu.RLock()
 	rules := h.fallbacks
 	h.fbMu.RUnlock()
 	if len(rules) == 0 {
 		return "", false
 	}
-	if modelHasCapacity(rt, model) {
+	// 渠道级不可用（ErrChannelUnavailable，如 workbuddyai 缺 device_token）：
+	// **不能**用 modelHasCapacity 早退——那种情况下账号是健康的（没冷却、没禁用），
+	// 早退会让降级链永远不触发，请求直接 503（2026-12-28 实测：
+	// 「upstream channel unavailable」后无「model fallback」日志）。
+	// 渠道整体不可用与「该模型没容量」是两种不同的失效形态，必须分开判定。
+	if !force && modelHasCapacity(rt, model) {
 		return "", true // 未全冷：走原路由，并告知探针「容量已在」
 	}
 	// 未全冷之外（模型全冷 / 整渠道全灭）都继续往下遍历规则找备胎：
