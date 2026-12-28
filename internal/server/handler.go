@@ -295,6 +295,8 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("POST /v1/audio/transcriptions", h.withAuth(h.audioTranscriptions))
 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
+	h.mux.HandleFunc("PUT /settings/device-token", h.withAuth(h.setDeviceToken))
+	h.mux.HandleFunc("PUT /settings/device-token/accounts/{uid}", h.withAuth(h.setDeviceTokenForAccount))
 	h.mux.HandleFunc("GET /healthz", h.healthz)
 	if cfg.WebUI != nil {
 		// no-cache 强制浏览器每次 revalidate：embed 资源随二进制更新，若不加，
@@ -483,6 +485,78 @@ func (h *Handler) currentAPIKey() string {
 func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
+}
+
+// setDeviceToken 全局端点：把 token 推进所有 workbuddyai 账号的 Extra["device_token"] 并落盘。
+// body: {"token": "...", "ttl_seconds": 600}（ttl_seconds 可选，默认 600）。
+func (h *Handler) setDeviceToken(w http.ResponseWriter, r *http.Request) {
+	h.setDeviceTokenForAccounts(w, r, "")
+}
+
+// setDeviceTokenForAccount 单账号端点：把 token 推进指定 uid 的账号 Extra["device_token"] 并落盘。
+func (h *Handler) setDeviceTokenForAccount(w http.ResponseWriter, r *http.Request) {
+	h.setDeviceTokenForAccounts(w, r, r.PathValue("uid"))
+}
+
+func (h *Handler) setDeviceTokenForAccounts(w http.ResponseWriter, r *http.Request, uid string) {
+	var body struct {
+		Token      string `json:"token"`
+		TTLSeconds int    `json:"ttl_seconds"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	token := strings.TrimSpace(body.Token)
+	if token == "" {
+		http.Error(w, "token required", http.StatusBadRequest)
+		return
+	}
+	ttl := body.TTLSeconds
+	if ttl <= 0 {
+		ttl = 600
+	}
+
+	rt := h.getRuntime(provider.WorkBuddyAI)
+	if rt == nil || rt.Pool == nil {
+		http.Error(w, "workbuddyai runtime not available", http.StatusServiceUnavailable)
+		return
+	}
+
+	// 确定目标账号
+	targets := []string{}
+	if uid != "" {
+		targets = append(targets, uid)
+	} else {
+		for _, st := range rt.Pool.List() {
+			targets = append(targets, st.UID)
+		}
+	}
+
+	updated := 0
+	for _, u := range targets {
+		acct := rt.Pool.AuthByUID(u)
+		if acct == nil {
+			continue
+		}
+		if acct.Extra == nil {
+			acct.Extra = map[string]string{}
+		}
+		acct.Extra["device_token"] = token
+		if err := acct.SaveAtomic(); err != nil {
+			log.Printf("device_token save failed uid=%s err=%v", u, err)
+			http.Error(w, "save failed: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		updated++
+		log.Printf("device_token set uid=%s (ttl=%d)", u, ttl)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"updated": updated,
+		"ttl":     ttl,
+	})
 }
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
