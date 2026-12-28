@@ -1555,10 +1555,11 @@ func v5EmitEnd(
 }
 
 // v5ParseTextInvokes 从文本中解析 <invoke name="...">...</invoke> 块，
-// 返回 tool_calls 列表和剩余非-invoke 文本。
+// 返回 tool_calls 列表和剩余非-invoke 文本（**包括** invoke 块之前的正文）。
 func v5ParseTextInvokes(text string) ([]any, string) {
 	var calls []any
 	remaining := text
+	var plain strings.Builder
 	// 匹配 <invoke name="...">...</invoke>
 	for {
 		start := strings.Index(remaining, "<invoke")
@@ -1572,6 +1573,9 @@ func v5ParseTextInvokes(text string) ([]any, string) {
 		}
 		end += start + len("</invoke>")
 		block := remaining[start:end]
+		// ⚠️ invoke 块**之前**的正文必须保留（模型常先说一句再调工具）；
+		// 原实现直接 remaining = remaining[end:] 会把前面的正文整段丢掉。
+		plain.WriteString(remaining[:start])
 		remaining = remaining[end:]
 
 		// 解析 name 属性
@@ -1631,18 +1635,26 @@ func v5ParseTextInvokes(text string) ([]any, string) {
 		}
 
 		argsJSON, _ := json.Marshal(args)
+		// 还原客户端工具名：上游文本协议里写的是挂载时的完整标签
+		// （mcp_codex_<name>），客户端只认自己声明的裸名，不剥前缀就是“未知工具”。
+		// 与原生 tool_call 路径（v5UnwrapCall）的剥前缀口径保持一致。
+		callName := name
+		if strings.HasPrefix(callName, v5MCPPrefix) {
+			callName = strings.TrimPrefix(callName, v5MCPPrefix)
+		}
 		calls = append(calls, map[string]any{
 			"id":    fmt.Sprintf("v5-text-%d", len(calls)),
 			"type":  "function",
 			"function": map[string]any{
-				"name":      name,
+				"name":      callName,
 				"arguments": string(argsJSON),
 			},
 		})
 	}
 
-	// remaining 是非-invoke 文本
-	return calls, remaining
+	// 非-invoke 文本 = invoke 块之前的正文 + 最后一块之后的尾巴
+	plain.WriteString(remaining)
+	return calls, plain.String()
 }
 
 func v5UnwrapCall(c *v5ToolCall) (string, string) {
