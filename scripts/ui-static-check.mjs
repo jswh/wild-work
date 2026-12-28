@@ -1798,6 +1798,31 @@ const regexOk = (re) => re.test(raw);
 
 // ---- 输出 ----
 let failed = 0;
+// ---- 面板本地静态链接必须在 embed 覆盖范围内存在 ----
+//
+// //go:embed all:web 只嵌入 cmd/wild-work/web/ 一个子树；面板里若引用了
+// 该子树之外的文件，链接在页面上存在、但 HTTP 404（2026-12-28 实测：
+// 面板的 generate.cjs 下载链接 404 ⇒ owner 拿不到 token 脚本）。
+// 这里静态拦住：抽出 index.html 里所有 ./ 开头的本地 href/src，逐个确认
+// 对应文件确实在 cmd/wild-work/web/ 下。
+{
+  const webDir = new URL("../cmd/wild-work/web/", import.meta.url);
+  const idxText = readFileSync(new URL("../cmd/wild-work/web/index.html", import.meta.url), "utf8");
+  const localRefs = [...idxText.matchAll(/(?:href|src)="(\.\/[^"]+)"/g)].map(m => m[1]);
+  const missingFiles = [];
+  for (const ref of localRefs) {
+    const rel = ref.replace(/^\.\//, "");
+    if (!rel || rel.includes("..")) continue;
+    try {
+      readFileSync(new URL(rel, webDir));
+    } catch {
+      missingFiles.push(ref);
+    }
+  }
+  check("面板本地静态链接全部在 embed 范围内（缺: " + (missingFiles.join(", ") || "无") + "）",
+    missingFiles.length === 0, missingFiles.join(", "));
+}
+
 for (const [name, pass, extra] of results) {
   console.log(`  ${pass ? "✅" : "❌"} ${name}${extra && !pass ? "  → " + extra : ""}`);
   if (!pass) failed++;
