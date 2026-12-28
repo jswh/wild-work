@@ -447,6 +447,20 @@ func main() {
 	// TraeCode（代码版）：与 TraeWork 同一上游、共用账号，仅 function 不同（solo_agent）。
 	trCodeUp := traework.NewTraeCode()
 	trCodeUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
+	// Trae 通道开关接线（config.Trae → traework.Client）：
+	// v5_disable 与 agent_v3_models 必须灌进两个 Client 实例，否则配置读了不生效
+	// ——Client 零值 V5Disable=false 会让全部 trae 请求直接切到 v5/generate，
+	// 且没有回退开关。名单由 []string 转 map[string]bool 供 O(1) 命中判断。
+	trAgentV3 := make(map[string]bool, len(cfg.Trae.AgentV3Models))
+	for _, m := range cfg.Trae.AgentV3Models {
+		if m = strings.TrimSpace(m); m != "" {
+			trAgentV3[m] = true
+		}
+	}
+	trUp.V5Disable = cfg.Trae.V5Disable
+	trUp.AgentV3Models = trAgentV3
+	trCodeUp.V5Disable = cfg.Trae.V5Disable
+	trCodeUp.AgentV3Models = trAgentV3
 	qdUp := qoder.New()
 	qdUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
 	wbaUp := workbuddyai.New()

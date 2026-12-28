@@ -56,34 +56,27 @@ func Classify(status int, body string) provider.ErrKind {
 	return provider.ErrNone
 }
 
-// shouldUseV5 报告该模型应走 v5/generate 通道。
+// transportOf 返回该模型实际走的通道标签，同时决定分发。
 //
 // 决策（@胖虎 配置口径，config.json "trae" 段 + WILDWORK_TRAE_* env）：
-//   1. V5Disable=true ⇒ 全回退 agent-v3（legacy llm_utils_chat）；
+//   1. V5Disable=true ⇒ 回退 agent-v3 create_agent_task；
 //   2. model 在 AgentV3Models 名单内 ⇒ 留在 agent-v3 create_agent_task；
 //   3. 其余 ⇒ 走 v5/generate。
 //
+// 日志标签与请求分发必须同源：早先分成 shouldUseV5（分发）与 transportLabel
+// （日志）两个函数，二者等价但各自维护；一旦只改一处，日志就会指向另一条通道
+// （V5Disable=true 时标签写 "legacy"，实际却是 agent-v3 create_agent_task），
+// 验收按日志判通道会判错。现在合并为单一函数，日志与分发同源。
+//
 // 配置在进程启动时读一次（config.Load → applyEnv），回退需重启生效。
-func (c *Client) shouldUseV5(model string) bool {
+func (c *Client) transportOf(model string) string {
 	if c.V5Disable {
-		return false
+		return "agent_v3"
 	}
 	if c.AgentV3Models != nil && c.AgentV3Models[model] {
-		return false
-	}
-	return true
-}
-
-// transportLabel 为日志打印当前请求实际走的通道。
-func (c *Client) transportLabel(model string) string {
-	switch {
-	case c.V5Disable:
-		return "legacy"
-	case c.AgentV3Models != nil && c.AgentV3Models[model]:
 		return "agent_v3"
-	default:
-		return "v5"
 	}
+	return "v5"
 }
 
 // Client Trae SOLO 上游 HTTP 客户端。
@@ -263,7 +256,7 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 	if obj, e := jsonExtractModel(body); e == nil {
 		model = obj
 	}
-	transport := c.transportLabel(model)
+	transport := c.transportOf(model)
 	log.Printf("traework transport=%s model=%s uid=%s", transport, model, a.UID)
 	if transport == "v5" {
 		return c.ChatStreamV5(a, body, model)

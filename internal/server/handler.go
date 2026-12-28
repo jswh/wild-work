@@ -1111,6 +1111,7 @@ func (h *Handler) serveRotation(
 	if attempts <= 0 {
 		attempts = 1
 	}
+rotationLoop:
 	for i := 0; i < attempts; i++ {
 		acct := h.pickWithSticky(rt, model)
 		if acct == nil {
@@ -1274,6 +1275,23 @@ func (h *Handler) serveRotation(
 					rt.Kind, acct.UID, model, escalated, kind)
 				transparentError(w, status, respBody)
 				return
+			case provider.ErrEndpointRejected:
+				// 上游端点级前置拒绝（Trae access_rejected [U002]/[U001]）：属上游前置风控
+				// 查表，与凭证/额度/频率无关 —— 换号、冷却、累计错误计数全无效（同一端点
+				// 对所有账号一视同仁），只会白烧好号配额。
+				//
+				// ⚠️ 原先无此 case，落到 default → NoteError 罚号（3 次即冷却 10 分钟），
+				// 且不 Rotatable → 直接 transparentError 透传给客户端，
+				// 于是 fallbackWorthy 里的 ErrEndpointRejected 永远收不到该错误，
+				// 降级链形同虚设。现在：不罚号、不轮换、不冷却，记下错误后退出轮转，
+				// 交回调用方按降级链换备胎渠道（见 handler.fallbackWorthy）。
+				log.Printf("upstream endpoint rejected platform=%s uid=%s model=%s status=%d body=%s（端点级拒绝：不罚号、不轮换，交降级链换备胎）",
+					rt.Kind, acct.UID, model, status, truncateBody(respBody))
+				lastErr = fmt.Errorf("upstream %s (http %d): %s", kind, status, truncateBody(respBody))
+				lastStatus = status
+				lastBody = respBody
+				lastKind = kind
+				break rotationLoop
 			case provider.ErrWafBlock, provider.ErrAccountFault:
 				// 账号级风控/授权故障：软冷却，不累计错误计数。
 				rt.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, kind.String())
