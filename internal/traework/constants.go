@@ -38,6 +38,13 @@ const (
 	EpCheckinClaim  = "/trae/api/v2/ug/checkin_credits/claim"
 	EpEntUsage      = "/trae/api/v2/pay/web_user_ent_usage" // 网页版积分接口（带 require_usage 拿实际用量）
 	EpModelsPricing = "/api/remote/v1/models"               // 模型定价接口
+
+	// V5/generate 通道（Trae CN 自 2026-12-26 起对 v3 端点恒 4011，
+	// 官方客户端 3.4.44 已迁至此端点，参考 magpie PR #3031）。
+	V5Host         = "https://api5-normal.mchost.guru" // 计费 host，v5/generate 部署在此
+	V5ClientVersion = "3.4.44"
+	V5ClientCode   = "20261222"
+	EpV5Generate   = "/api/agent/v5/generate"
 )
 
 const DefaultConfigName = "glm-5.2"

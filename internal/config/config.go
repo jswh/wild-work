@@ -203,6 +203,21 @@ type Config struct {
 		MaxTokensCap int `json:"max_tokens_cap"`
 	} `json:"compat"`
 
+	// Trae CN 渠道 v5/generate 接入（Trae CN 自 2026-12-26 起对 v3 端点
+	// llm_utils_chat / create_agent_task 恒 4011 access_rejected [U002]，官方客户端
+	// 已迁 `/api/agent/v5/generate`）。
+	//
+	//   v5_disable=true ⇒ 全渠道回退旧 SOLO llm_utils_chat（对齐 TRAE_V5_DISABLE=1）；
+	//   false            ⇒ 走 v5/generate。
+	//   agent_v3_models 非空 ⇒ 名单内模型**留在 agent-v3 create_agent_task**，其余走 v5。
+	//   一次只挪一两个模型，出问题只影响那一两个，不用整条渠道一起赌。
+	//
+	// 读取时机：进程启动时读一次（Load → applyEnv），回退需重启生效。
+	Trae struct {
+		V5Disable    bool     `json:"v5_disable"`
+		AgentV3Models []string `json:"agent_v3_models,omitempty"`
+	} `json:"trae,omitempty"`
+
 	// BackupProxy 应用内**备用上游通道**（单一代理地址，http/https/socks5）。
 	// **不参与任何常规请求**：各渠道一律直连；仅当渠道自己判定「上游按地区拒绝」时，
 	// 才在同一次请求内经它重放一次（留空 = 无备用通道，失败原样透传）。决议 R57。
@@ -523,6 +538,20 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WILDWORK_REPAIR_TOOL_PAIRING"); v != "" {
 		// 同上口径（与 WILDWORK_LOOP_GUARD 一致，免得多一种写法）。
 		c.RepairToolPairing = !(v == "0" || strings.EqualFold(v, "false") || strings.EqualFold(v, "no"))
+	}
+	if v := os.Getenv("WILDWORK_TRAE_V5_DISABLE"); v != "" {
+		c.Trae.V5Disable = !(v == "0" || strings.EqualFold(v, "false") || strings.EqualFold(v, "no"))
+	}
+	if v := os.Getenv("WILDWORK_TRAE_AGENT_V3_MODELS"); v != "" {
+		models := strings.Split(v, ",")
+		out := make([]string, 0, len(models))
+		for _, m := range models {
+			m = strings.TrimSpace(m)
+			if m != "" {
+				out = append(out, m)
+			}
+		}
+		c.Trae.AgentV3Models = out
 	}
 }
 

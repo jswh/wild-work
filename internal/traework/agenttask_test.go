@@ -260,6 +260,7 @@ func TestChatStreamAgentTaskEndToEnd(t *testing.T) {
 	defer srv.Close()
 
 	c := New()
+	c.V5Disable = true // 测试走 agent-v3 路径（v5 需真实上游，另设 TestChatStreamV5EndToEnd）
 	c.AgentHost = srv.URL
 	c.HTTP = srv.Client()
 	c.StreamHTTP = srv.Client()
@@ -293,3 +294,4 @@ func TestChatStreamAgentTaskEndToEnd(t *testing.T) {
 		t.Fatalf("finish_reason = %v", agg)
 	}
 }
+

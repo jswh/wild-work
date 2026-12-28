@@ -1067,17 +1067,20 @@ type rotationResult struct {
 	lastBody   []byte
 }
 
-// fallbackWorthy 报告「轮转耗尽后是否值得就地换模型」。
+// fallbackWorthy 报告「轮转耗尽后是否值得就地换模型”。
 //
-// 只认两类「本渠道对该模型已无承载能力」的错误：
+// 只认三类「本渠道对该模型已无承载能力」的错误：
 //   - ErrHardCredit：积分耗尽 → 账号进 12h 硬冷却，本渠道容量已翻 false；
 //   - ErrSoftRate：模型饱和（14003 Model busy / 6004 usage exceeds frequency
-//     limit）→ 全部账号对该模型都在模型级冷却，轮转已无号可选。
+//     limit）→ 全部账号对该模型都在模型级冷却，轮转已无号可选；
+//   - ErrEndpointRejected：上游端点级前置拒绝（Trae access_rejected 等，
+//     非凭证/限流，换号亦然），不罚号、不冷却，走降级链换备胎，避免
+//     原样透传到客户端（owner 12-28 批准，task #wild-work:#31）。
 //
 // 其余错误不换模型：内容类/请求类错误换模型必然复现（换模型只是白烧备胎额度），
 // 5xx/登录态问题换模型也治不了本，原样透传让客户端与运维看到真实原因。
 func fallbackWorthy(kind provider.ErrKind) bool {
-	return kind == provider.ErrHardCredit || kind == provider.ErrSoftRate
+	return kind == provider.ErrHardCredit || kind == provider.ErrSoftRate || kind == provider.ErrEndpointRejected
 }
 
 // serveRotation：chatCompletions 的轮转选号 + 上游交互 + 耗尽出口段（原代码整体

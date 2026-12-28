@@ -306,6 +306,8 @@ const (
 	ErrPassthrough                   // 请求级拒绝（形态/地域/身体不被接受）→ 原文透传，不罚账号不轮转
 	ErrQueued                        // 上游「模型排队中」提示（qodercn 10605 isQueued）→ 换号可能命中不同队列
 	ErrUpstream                      // 上游任务级失败（如异步生图任务 FAILED/CANCELED）→ 不换号、不罚账号
+	ErrEndpointRejected              // 上游端点级前置拒绝（Trae access_rejected 等）→ 不罚号、不轮换，
+	//                                 触发模型降级链换备胎，避免原样透传到客户端
 )
 
 func (k ErrKind) String() string {
@@ -342,6 +344,8 @@ func (k ErrKind) String() string {
 		return "queued"
 	case ErrUpstream:
 		return "upstream"
+	case ErrEndpointRejected:
+		return "endpoint_rejected"
 	default:
 		return "none"
 	}

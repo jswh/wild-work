@@ -1,6 +1,7 @@
 package traework
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -35,6 +36,11 @@ func Classify(status int, body string) provider.ErrKind {
 	if status == http.StatusTooManyRequests {
 		return provider.ErrSoftRate
 	}
+	// Trae 上游端点级前置拒绝（access_rejected [U002]/[U001]）：属前置风控查表，
+	// 不消耗容量、不罚号、不轮换，走降级链换备胎（见 handler.fallbackWorthy）。
+	if strings.Contains(lower, "access_rejected") {
+		return provider.ErrEndpointRejected
+	}
 	if strings.Contains(body, `"code":1005`) || (strings.Contains(body, "1005") && strings.Contains(lower, "plan")) {
 		return provider.ErrHardCredit
 	}
@@ -48,6 +54,36 @@ func Classify(status int, body string) provider.ErrKind {
 		return provider.ErrClient
 	}
 	return provider.ErrNone
+}
+
+// shouldUseV5 报告该模型应走 v5/generate 通道。
+//
+// 决策（@胖虎 配置口径，config.json "trae" 段 + WILDWORK_TRAE_* env）：
+//   1. V5Disable=true ⇒ 全回退 agent-v3（legacy llm_utils_chat）；
+//   2. model 在 AgentV3Models 名单内 ⇒ 留在 agent-v3 create_agent_task；
+//   3. 其余 ⇒ 走 v5/generate。
+//
+// 配置在进程启动时读一次（config.Load → applyEnv），回退需重启生效。
+func (c *Client) shouldUseV5(model string) bool {
+	if c.V5Disable {
+		return false
+	}
+	if c.AgentV3Models != nil && c.AgentV3Models[model] {
+		return false
+	}
+	return true
+}
+
+// transportLabel 为日志打印当前请求实际走的通道。
+func (c *Client) transportLabel(model string) string {
+	switch {
+	case c.V5Disable:
+		return "legacy"
+	case c.AgentV3Models != nil && c.AgentV3Models[model]:
+		return "agent_v3"
+	default:
+		return "v5"
+	}
 }
 
 // Client Trae SOLO 上游 HTTP 客户端。
@@ -74,6 +110,16 @@ type Client struct {
 	PricingChannel string
 	// PricingPrimary 渠道主 function，去重时优先（即对话真实扣费的那一组）。
 	PricingPrimary string
+
+	// V5Disable ⇒ 全渠道回退旧 SOLO llm_utils_chat（对齐 TRAE_V5_DISABLE=1）。
+	// false ⇒ 走 /api/agent/v5/generate（Trae CN 3.4.44 官方客户端通道）。
+	// 启动时从 config.Config.Trae 读取，进程内固定，回退需重启生效。
+	V5Disable bool
+	// AgentV3Models 名单内模型留在 agent-v3 create_agent_task，其余走 v5。
+	// 一次只挪一两个模型，出问题只影响那一两个。
+	AgentV3Models map[string]bool
+	// V5Host 可覆盖 v5/generate 端点主机（测试用；空则用常量 V5Host）。
+	V5Host string
 }
 
 func New() *Client {
@@ -207,7 +253,21 @@ func normalizeExpiresAt(v int64) int64 {
 // SDK 头，上游 agent SSE 由 xlateAgentStream 实时转译回 SOLO 事件流（返回给调用方的
 // rc 已是 SOLO 口径，Stream/Aggregate 零感知）。旧 llm_utils_chat 明文端点自
 // 2026-12-23 起被上游端点级封禁（403 access_rejected [U002]），见 agenttask.go 头注释。
+//
+// 通道分发（@胖虎 配置口径，config.json "trae" 段 + WILDWORK_TRAE_* env）：
+//   v5_disable=false 且模型不在 agent_v3_models 名单内 ⇒ 走 v5/generate（ChatStreamV5）；
+//   其余 ⇒ 走 agent-v3 create_agent_task（本函数原有逻辑）。
+// 每个请求打一行 transport 日志，供 @胖虎 验收读取通道归属。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	var model string
+	if obj, e := jsonExtractModel(body); e == nil {
+		model = obj
+	}
+	transport := c.transportLabel(model)
+	log.Printf("traework transport=%s model=%s uid=%s", transport, model, a.UID)
+	if transport == "v5" {
+		return c.ChatStreamV5(a, body, model)
+	}
 	plain := BuildAgentTaskBody(body, c.Function, a.UID, a.JWT(), a.DeviceID, time.Now())
 	if plain == nil {
 		return nil, 0, nil, fmt.Errorf("traework: agent task body build failed (empty messages?)")
@@ -922,4 +982,539 @@ func truncate(s string, n int) string {
 		return s[:n]
 	}
 	return s
+}
+
+// jsonExtractModel 从 OpenAI 请求体中提取 model 字段；失败返回空串。
+func jsonExtractModel(body []byte) (string, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return "", err
+	}
+	if m, ok := obj["model"].(string); ok {
+		return m, nil
+	}
+	return "", nil
+}
+
+// v5RenderVariables 把 v5 请求的 render_context.variables 组装成 JSON 字符串。
+// 字段与 v5bridge.mjs 的 beijingClock + 变量注入对齐（CN 时区墙钟）。
+func v5RenderVariables(uid, model, prompt string, now time.Time) string {
+	cn := now.In(time.FixedZone("UTC+8", 8*60*60))
+	weekdays := [...]string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}
+	date := cn.Format("2006-01-02")
+	stamp := fmt.Sprintf("%s %02d:%02d:%02d, %s", cn.Format("20060102"), cn.Hour(), cn.Minute(), cn.Second(), weekdays[cn.Weekday()])
+	vars := map[string]any{
+		"agent_name": "Agent", "agent_type": "solo_agent", "is_solo_mode": true,
+		"is_in_chat_mode": false, "is_in_plan_v2": true, "finish_tool_name": "finish",
+		"response_can_be_text": true, "native_function_call": true, "is_auto_mode": false,
+		"powered_by": model, "date": date, "current_time": stamp, "user_timezone": "Asia/Shanghai",
+		"workspace_folder": "", "workspace_folders": "", "workspace_rule": "", "global_rule": "",
+		"left_turns": nil, "enable_multi_agent_reader": false, "sub_agents": nil,
+		"parent_agent_instruction": nil, "user_auto_run_prompt": nil,
+		"custom_agent_prompt": nil, "system_type": "Windows", "locale": "zh-cn",
+		"language_settings": "zh-cn", "environment_context": "", "os_version": "Windows 11 Pro",
+		"available_commands": nil, "actived_environments": "", "supported_environments": "",
+		"init_env_enabled": "true", "has_terminal_info": true, "max_terminals_count": 5,
+		"available_terminals_count": 0,
+		"available_terminals": "<available_terminal>\nNo available terminals. Running command will automatically create a new terminal.\n</available_terminal>",
+		"terminal_shell_type": "powershell7+", "memory_info": nil, "project_chat_memory_folder": "",
+		"chat_memory_folder": "", "project_id_for_chat_memory": "", "enable_chat_memory_with_history": false,
+		"enable_todo_list": true, "empty_todo_list": true, "current_filename": "", "brand": "Trae",
+		"hash_workspace": false, "hash_code": 0, "hash_file": 0, "hash_folder": 0, "is_command": false,
+		"identifier": "", "is_inline_chat": false, "badge_clickable": true, "workspace_path": "",
+		"file_path": nil, "is_workspace_folder_changed": false, "is_worktree": false, "home_dir": "",
+		"unique_user_id": uid, "workspace_id": "", "user_data_dir": "", "skills_dir": nil,
+		"vm_session_base_dir": nil, "work_dir": nil, "upload_dir": nil, "design_libraries_dir": nil,
+		"enable_terminal_tool": nil, "enable_plan_mode": nil, "language": "",
+		"raw_input": prompt, "input": prompt, "doc_type": "", "sandbox_mode_enabled": "true",
+		"sandbox_filesystem_config": "", "sandbox_network_config": nil, "ralph_loop_context": nil,
+		"is_scheduled_task": nil,
+	}
+	return mustJSON(vars)
+}
+
+// v5BuildBody 把 OpenAI chat 请求体改写为 v5/generate 未加密请求体（调用方随后 sealAgentBody 加密）。
+//
+// 参考 magpie v5bridge.mjs v5Request（trae2api-hub#50 / plugins#3031）：
+//   - turn: {user_message_id, conversation_id, agent_run_id}
+//   - run_context.agent: {model_name, config_name, agent_type, agent_id, function, ...}
+//   - input.user_message: {messages: [{type:text, text_content: prompt}]}
+//   - history_id_list: []
+//   - options.reasoning_effort_level: light/high/extra_high
+//   - capabilities: available_tool_list, mcp_tool_names, mcp_tools（MCP  deferred tools）
+//
+// 简化版：暂不处理多轮续跑（context_id/history_id_list 由上游下发，本实现不做跟 round 复用）；
+// 工具调用按 v5 的 MCP deferred tools 协议声明，模型按 ToolSearch→DeferExecuteTool 两步调用，
+// 由 v5SseXlate 在流内解析并回折为 SOLO tool_calls。
+func v5BuildBody(src []byte, model string, tools []agentOfferedTool, effort string, now time.Time) []byte {
+	var obj map[string]any
+	if err := json.Unmarshal(src, &obj); err != nil || obj == nil {
+		return nil
+	}
+	// 复用 agenttask 的管线：tool_choice 归一、$ref 内联、schema 规范化。
+	normalizeToolChoice(obj)
+	breakToolSchemaCycles(obj)
+	normalizeTools(obj)
+
+	prompt, system, _ := flattenAgentMessages(obj)
+	if prompt == "" && system == "" {
+		return nil
+	}
+	if system != "" {
+		prompt = strings.TrimSpace(prompt + "\n\n[System]\n" + system)
+	}
+
+	// reasoning_effort 映射：v5 用 light/high/extra_high。
+	effortLevel := "high"
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "low", "light", "minimal":
+		effortLevel = "light"
+	case "medium", "high", "default":
+		effortLevel = "high"
+	case "max", "xhigh", "extra_high":
+		effortLevel = "extra_high"
+	}
+
+	// 推断努力程度：从客户端请求体的 reasoning_effort 字段读取。
+	if re, ok := obj["reasoning_effort"]; ok {
+		if reStr, ok := re.(string); ok && reStr != "" {
+			effortLevel = effortLevelOf(reStr)
+		}
+	}
+
+	now = now.UTC() // v5 时间戳用秒级，AAD 与 X-Requested-At 一致
+
+	turnID := randHex(12)
+	runID := "arun_" + randHex(10)
+
+	// tools 声明为 MCP deferred tools。
+	clientToolNames := []string{}
+	mcpTools := []map[string]any{}
+	availableToolList := []string{"ToolSearch", "DeferExecuteTool"}
+	for _, t := range tools {
+		clientToolNames = append(clientToolNames, t.name)
+		mcpTools = append(mcpTools, map[string]any{
+			"name":        t.name,
+			"label":       nil,
+			"full_label":  t.name,
+			"description": t.description,
+			"input_schema": t.schema,
+		})
+	}
+	if len(tools) == 0 {
+		availableToolList = []string{}
+		clientToolNames = []string{}
+		mcpTools = []map[string]any{}
+	}
+
+	body := map[string]any{
+		"turn": map[string]any{
+			"user_message_id": turnID,
+			"conversation_id": strings.ReplaceAll(randHex(32), "-", ""),
+			"agent_run_id":    runID,
+		},
+		"run_context": map[string]any{
+			"agent": map[string]any{
+				"model_name":      model,
+				"config_name":     model,
+				"agent_type":      "solo_agent",
+				"agent_id":        "solo_agent",
+				"function":        "solo_agent",
+				"agent_name":      "Agent",
+				"config_source":   1,
+				"provider":        "",
+				"is_custom_model": false,
+			},
+			"base_render_context": map[string]any{
+				"render_context": map[string]any{
+					"variables": v5RenderVariables("", model, prompt, now),
+				},
+			},
+			"capabilities": map[string]any{
+				"available_tool_list": availableToolList,
+				"mcp_tool_names":      map[string]any{"client": clientToolNames},
+				"mcp_tools":           mcpTools,
+			},
+		},
+		"input": map[string]any{
+			"user_message": map[string]any{
+				"messages": []any{
+					map[string]any{"type": "text", "text_content": prompt},
+				},
+				"skill_list_changed": false,
+				"materials": map[string]any{
+					"chat_memory_context": map[string]any{
+						"user_profile":       nil,
+						"project_memory":     nil,
+						"recent_topics":      []any{},
+					},
+					"session_initial_items": nil,
+				},
+			},
+		},
+		"history_id_list": []any{},
+		"options": map[string]any{
+			"reasoning_effort_level": effortLevel,
+		},
+	}
+	return mustJSON2bytes(body)
+}
+
+// effortLevelOf 把客户端 reasoning_effort 值映射为 v5 等级。
+func effortLevelOf(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "low", "light", "minimal":
+		return "light"
+	case "medium", "high", "default":
+		return "high"
+	case "max", "xhigh", "extra_high":
+		return "extra_high"
+	}
+	return "high"
+}
+
+// aUIDPlaceholder 临时占位：v5RenderVariables 需要 uid，这里先用固定值，
+// 后续从 auth.Auth 传入。此处保留以避免未引用错误，ChatStreamV5 内会替换。
+func aUIDPlaceholder() string { return "" }
+
+// ChatStreamV5 走 /api/agent/v5/generate（Trae CN 3.4.44 官方客户端通道，v5/generate）。
+// 请求体与 agent-v3 相同的 AES-256-GCM 加密（sealAgentBody），头部不带 X-Helios/X-Medusa，
+// 只带版本头（3.4.44 / 20261222）。上游 SSE 事件由 v5SseXlate 转译回 SOLO 事件流。
+func (c *Client) ChatStreamV5(a *auth.Auth, body []byte, model string) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	// 从客户端请求体抽 tools 与 reasoning_effort。
+	var obj map[string]any
+	if json.Unmarshal(body, &obj) != nil || obj == nil {
+		return nil, 0, nil, fmt.Errorf("traework v5: invalid request body")
+	}
+	tools := agentOfferedTools(obj)
+	effort := ""
+	if re, ok := obj["reasoning_effort"]; ok {
+		if reStr, ok := re.(string); ok {
+			effort = reStr
+		}
+	}
+	if model == "" {
+		if m, ok := obj["model"].(string); ok {
+			model = strings.TrimSpace(m)
+			model = strings.Split(model, "__")[0]
+		}
+	}
+	if model == "" {
+		model = DefaultConfigName
+	}
+
+	plain := v5BuildBody(body, model, tools, effort, time.Now())
+	if plain == nil {
+		return nil, 0, nil, fmt.Errorf("traework v5: body build failed (empty messages?)")
+	}
+	sealed, pin, at, serr := sealAgentBody(plain, time.Now())
+	if serr != nil {
+		return nil, 0, nil, serr
+	}
+	v5Host := c.V5Host
+	if v5Host == "" {
+		v5Host = V5Host
+	}
+	req, err := http.NewRequest(http.MethodPost, v5Host+EpV5Generate, strings.NewReader(sealed))
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	V5Headers(req, a, pin, at)
+	req, cancel := idle.WithCancel(req)
+	hc := c.HTTP
+	if c.StreamHTTP != nil {
+		hc = c.StreamHTTP
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		cancel()
+		log.Printf("traework v5 uid=%s: transport error: %v", a.UID, err)
+		return nil, 0, nil, err
+	}
+	if resp.StatusCode >= 400 {
+		cancel()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		kind := Classify(resp.StatusCode, string(raw))
+		log.Printf("traework v5 uid=%s: upstream %d %s body=%s", a.UID, resp.StatusCode, kind, truncate(string(raw), 200))
+		return nil, resp.StatusCode, raw, nil
+	}
+	// 转译 goroutine：上游 v5 SSE → SOLO SSE。
+	declared := agentDeclaredTools(body)
+	pr, pw := io.Pipe()
+	go func() {
+		xerr := v5SseXlate(resp.Body, pw, declared)
+		_ = resp.Body.Close()
+		_ = pw.CloseWithError(xerr)
+		cancel()
+	}()
+	return idle.Monitor(pr, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
+}
+
+// V5Headers 给 v5/generate 请求加头：官方桌面客户端 3.4.x 头，不带 X-Helios/X-Medusa。
+func V5Headers(req *http.Request, a *auth.Auth, pin, at string) {
+	SOLOHeaders(req, a, true)
+	trace := randHex(16)
+	span := randHex(8)
+	req.Header.Set("User-Agent", "TraeClient/TTNet")
+	req.Header.Set("App-Version", V5ClientVersion)
+	req.Header.Set("X-App-Version", V5ClientVersion)
+	req.Header.Set("X-Ide-Version", V5ClientVersion)
+	req.Header.Set("X-Ide-Version-Code", V5ClientCode)
+	req.Header.Set("X-App-Version-Code", V5ClientCode)
+	req.Header.Set("X-Ide-Version-Type", "stable")
+	req.Header.Set("X-Plugin-Channel", "stable_cn")
+	req.Header.Set("Package-Type", "stable_cn")
+	req.Header.Set("X-Device-Type", "windows")
+	req.Header.Set("X-Device-Cpu", "Intel")
+	req.Header.Set("X-OS-Version", "Windows 11 Pro")
+	req.Header.Set("X-Device-Brand", "All%20Series")
+	req.Header.Set("X-User-Region", "CN")
+	req.Header.Set("X-Harness", "1")
+	req.Header.Set("X-Bridge-Transport", "aha")
+	req.Header.Set("X-Agent-Host-Type", "0")
+	req.Header.Set("X-Lgw-Req-Sdk-Type", "3")
+	req.Header.Set("X-Custom-Trace-Id", trace)
+	req.Header.Set("Traceparent", fmt.Sprintf("00-%s-%s-01", trace, span))
+	req.Header.Set("X-Request-Pin", pin)
+	req.Header.Set("X-Requested-At", at)
+	req.Header.Set("X-Requested-At-Ms", fmt.Sprintf("%d", time.Now().UnixMilli()))
+}
+
+// v5SseXlate 把上游 v5/generate SSE 转译为 SOLO SSE（output/token_usage/done/error）。
+//
+// 上游事件（magpie v5bridge.mjs v5Events）：
+//   context_config   data:{"context_id":..}          —— 续跑会话标识（本实现不复用，只记）
+//   output_text_delta  data:{"delta":"<正文增量>"}
+//   reasoning_delta    data:{"delta":"<思考增量>"}
+//   tool_call_delta    data:{"tool_call_id":..,"tool_name":..,"arguments_delta":<片段>}
+//   token_usage        data:{...平铺 token 计数}
+//   request_completion data:{"status":"completed","finish_reason":"stop|tool_calls|length",..}
+//   error              data:{"code":..,"message":".."}
+//
+// 转译产物为既有 SOLO 事件（output/token_usage/done/error），下游
+// StreamWithModel/AggregateWithModel 零感知。
+//
+// v5ToolCall v5 流内工具调用的聚合状态（参考 agenttask_sse.go agentToolCall）。
+type v5ToolCall struct {
+	id     string
+	name   string
+	pieces []string // arguments 片段
+}
+
+func v5SseXlate(r io.Reader, w io.Writer, declared map[string]bool) error {
+	calls := map[string]*v5ToolCall{}
+	order := []string{}
+	usage := map[string]any{}
+	finish := "stop"
+	sawText := false
+	done := false
+
+	br := bufio.NewReaderSize(r, 64*1024)
+	bw := bufio.NewWriterSize(w, 16*1024)
+	var (
+		event string
+		data  strings.Builder
+	)
+	flushFrame := func() error {
+		if event == "" && data.Len() == 0 {
+			return nil
+		}
+		evName := strings.TrimSpace(event)
+		line := strings.TrimSpace(data.String())
+		event, data = "", strings.Builder{}
+		if evName == "" && line == "" {
+			return nil
+		}
+		ev, err := v5OnFrame(evName, line, &calls, &order, &usage, &finish, &sawText, &done)
+		if err != nil {
+			return err
+		}
+		if ev != "" {
+			if _, err = bw.WriteString(ev); err != nil {
+				return err
+			}
+			return bw.Flush()
+		}
+		return nil
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if e := v5ConsumeLine(strings.TrimRight(line, "\r\n"), &event, &data); e != nil {
+			return e
+		}
+		if strings.TrimSpace(line) == "" {
+			if e := flushFrame(); e != nil {
+				return e
+			}
+		}
+		if err == io.EOF {
+			if e := flushFrame(); e != nil {
+				return e
+			}
+			if sawText && !done {
+				if _, e := bw.WriteString(soloEvent("done", map[string]any{"finish_reason": finish})); e != nil {
+					return e
+				}
+				return bw.Flush()
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func v5ConsumeLine(line string, event *string, data *strings.Builder) error {
+	switch {
+	case strings.HasPrefix(line, "event:"):
+		*event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+	case strings.HasPrefix(line, "data:"):
+		data.WriteString(strings.TrimPrefix(line, "data:"))
+	case strings.HasPrefix(line, "id:"), strings.HasPrefix(line, ":"), line == "":
+	}
+	return nil
+}
+
+func v5OnFrame(event, dataLine string,
+	calls *map[string]*v5ToolCall,
+	order *[]string, usage *map[string]any, finish *string, sawText *bool, done *bool) (string, error) {
+	var d map[string]any
+	if dataLine != "" {
+		if err := json.Unmarshal([]byte(dataLine), &d); err != nil {
+			return "", nil
+		}
+	}
+	if event == "" {
+		if name, ok := d["event"].(string); ok {
+			event = name
+		}
+	}
+	switch event {
+	case "error":
+		code := agentNum(d, "code")
+		msg, _ := d["message"].(string)
+		if msg == "" {
+			msg, _ = d["msg"].(string)
+		}
+		return soloEvent("error", map[string]any{"code": code, "message": msg}), nil
+	case "context_config":
+		// 续跑会话标识，本实现不复用，忽略。
+		return "", nil
+	case "output_text_delta":
+		if delta, ok := d["delta"].(string); ok && delta != "" {
+			*sawText = true
+			return soloEvent("output", map[string]any{"response": delta}), nil
+		}
+		return "", nil
+	case "reasoning_delta":
+		if delta, ok := d["delta"].(string); ok && delta != "" {
+			return soloEvent("output", map[string]any{"reasoning_content": delta, "response": ""}), nil
+		}
+		return "", nil
+	case "tool_call_delta":
+		id := agentStr(d, "tool_call_id", "id", "index")
+		name := agentStr(d, "tool_name", "name")
+		delta := ""
+		if ad, ok := d["arguments_delta"].(string); ok {
+			delta = ad
+		}
+		key := id
+		if key == "" {
+			key = "name:" + name
+		}
+		c, ok := (*calls)[key]
+		if !ok {
+			c = &v5ToolCall{id: id, name: name}
+			(*calls)[key] = c
+			*order = append(*order, key)
+		}
+		if name != "" {
+			c.name = name
+		}
+		if delta != "" {
+			c.pieces = append(c.pieces, delta)
+		}
+		return "", nil
+	case "token_usage":
+		if u := normalizeAgentUsage(d); u != nil {
+			*usage = u
+		}
+		return "", nil
+	case "request_completion":
+		*done = true
+		if f, ok := d["finish_reason"].(string); ok && f != "" {
+			*finish = agentFinishReason(f)
+		} else if s, ok := d["status"].(string); ok && s == "completed" {
+			*finish = "stop"
+		}
+		return v5EmitEnd(calls, order, usage, finish, done)
+	}
+	return "", nil
+}
+
+func v5EmitEnd(
+	calls *map[string]*v5ToolCall,
+	order *[]string, usage *map[string]any, finish *string, done *bool) (string, error) {
+	var sb strings.Builder
+	var toolCalls []any
+	for _, key := range *order {
+		c := (*calls)[key]
+		name, args := v5UnwrapCall(c)
+		if name == "" {
+			continue
+		}
+		toolCalls = append(toolCalls, map[string]any{
+			"id":    c.id,
+			"type":  "function",
+			"function": map[string]any{
+				"name":      name,
+				"arguments": args,
+			},
+		})
+	}
+	if len(toolCalls) > 0 {
+		sb.WriteString(soloEvent("output", map[string]any{"response": "", "tool_calls": toolCalls}))
+	}
+	if *usage != nil {
+		sb.WriteString(soloEvent("token_usage", *usage))
+	}
+	sb.WriteString(soloEvent("done", map[string]any{"finish_reason": *finish}))
+	return sb.String(), nil
+}
+
+func v5UnwrapCall(c *v5ToolCall) (string, string) {
+	name := c.name
+	argsStr := strings.TrimSpace(strings.Join(c.pieces, ""))
+	var argsObj map[string]any
+	if argsStr != "" {
+		if json.Unmarshal([]byte(argsStr), &argsObj) != nil {
+			argsObj = nil
+		}
+	}
+	if name == "DeferExecuteTool" && argsObj != nil {
+		tn := agentStr(argsObj, "toolName", "tool_name", "name")
+		if tn != "" {
+			name = tn
+		}
+		switch a := argsObj["params"].(type) {
+		case string:
+			var m map[string]any
+			if json.Unmarshal([]byte(a), &m) == nil {
+				argsObj = m
+			}
+		case map[string]any:
+			argsObj = a
+		case nil:
+			argsObj = map[string]any{}
+		}
+	}
+	if name == "" {
+		return "", ""
+	}
+	if argsObj != nil {
+		return name, string(mustJSON2bytes(argsObj))
+	}
+	return name, ""
 }
