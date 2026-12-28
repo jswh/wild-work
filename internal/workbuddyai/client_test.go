@@ -2,8 +2,11 @@ package workbuddyai
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
+
+	"wild-work/internal/auth"
 )
 
 // TestPrepareBodyForcesStream 上游拒绝非流式请求（实测 code=11101）。
@@ -279,5 +282,27 @@ func TestStaticModelsSane(t *testing.T) {
 		if !ids[want] {
 			t.Errorf("static table missing %s", want)
 		}
+	}
+}
+
+// TestChatHeadersRequiresDeviceToken 缺少 device_token 时拒绝发送（owner 12-28 批准，
+// task #wild-work:#31）：不允许裸奔被封号，有 token 时注入头。
+func TestChatHeadersRequiresDeviceToken(t *testing.T) {
+	mk := func(extra map[string]string) *http.Request {
+		req, _ := http.NewRequest(http.MethodPost, "https://www.workbuddy.ai/api/chat", nil)
+		return req
+	}
+	// 无 token：应返回错误，不发送。
+	req := mk(nil)
+	if err := chatHeaders(req, &auth.Auth{UID: "u1", AccessToken: "tok"}, "c1", "t1"); err == nil {
+		t.Fatalf("expected error when device_token missing")
+	}
+	// 有 token：注入头且无错误。
+	req2 := mk(nil)
+	if err := chatHeaders(req2, &auth.Auth{UID: "u1", AccessToken: "tok", Extra: map[string]string{"device_token": "v3:abc"}}, "c1", "t1"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if v := req2.Header.Get("X-Device-Token"); v != "v3:abc" {
+		t.Fatalf("X-Device-Token = %q, want v3:abc", v)
 	}
 }

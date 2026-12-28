@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -99,7 +100,7 @@ func commonHeaders(req *http.Request) {
 // conv / turn 来自 conversationAnchors（会话级 / 轮级锚点），三层语义见同目录 convheaders.go：
 // 会话 id 同会话恒定、轮 id 一次 user send 一个值（重试与换号复用）、
 // 调用 id 每请求新生成。锚点为空时退回随机（历史行为）。
-func chatHeaders(req *http.Request, a *auth.Auth, conv, turn string) {
+func chatHeaders(req *http.Request, a *auth.Auth, conv, turn string) error {
 	commonHeaders(req)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
@@ -115,6 +116,14 @@ func chatHeaders(req *http.Request, a *auth.Auth, conv, turn string) {
 	}
 	req.Header.Set("X-Domain", wbaiDomain)
 	injectAttributionWBAI(req)
+	// X-Device-Token：腾讯图灵盾设备风控令牌（owner 12-28 批准加入，task #wild-work:#31）。
+	// token 由 owner 侧真实客户端按账号生成并推送，存在 a.Extra["device_token"]；缺失时
+	// 拒绝发送（不允许裸奔被封号），非空时注入头。
+	if v := a.Extra["device_token"]; v != "" {
+		req.Header.Set("X-Device-Token", v)
+	} else {
+		return errors.New("workbuddyai: missing X-Device-Token in account Extra; refuse to send without device token")
+	}
 	// 会话头族按三层语义分层（见同目录 convheaders.go）：
 	//	X-Conversation-ID         会话级（带连字符 UUID，官方抓包形态）
 	//	X-Conversation-Request-ID 轮级（32 hex，工具回调/重试/换号复用）
@@ -129,6 +138,7 @@ func chatHeaders(req *http.Request, a *auth.Auth, conv, turn string) {
 	req.Header.Set("X-Conversation-Message-ID", msgID)
 	req.Header.Set("X-Request-ID", msgID)
 	req.Header.Set("X-Root-Request-ID", turnID)
+	return nil
 }
 
 func injectAttributionWBAI(req *http.Request) {
@@ -310,7 +320,9 @@ func (c *Client) chatStreamOnce(a *auth.Auth, prepared []byte, conv, turn string
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	chatHeaders(req, a, conv, turn)
+	if err := chatHeaders(req, a, conv, turn); err != nil {
+		return nil, 0, nil, err
+	}
 	req, cancel := idle.WithCancel(req)
 	hc := c.HTTP
 	if c.StreamHTTP != nil {

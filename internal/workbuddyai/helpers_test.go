@@ -13,6 +13,7 @@ func testAuth() *auth.Auth {
 	return &auth.Auth{
 		Kind: "workbuddyai", AccessToken: "test-token",
 		RefreshToken: "test-refresh", UID: "test-uid", Domain: "www.workbuddy.ai",
+		Extra:           map[string]string{"device_token": "v3:test-device-token"},
 	}
 }
 
