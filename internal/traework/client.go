@@ -1269,6 +1269,11 @@ func V5Headers(req *http.Request, a *auth.Auth, pin, at string) {
 	req.Header.Set("X-Lgw-Req-Sdk-Type", "3")
 	req.Header.Set("X-Custom-Trace-Id", trace)
 	req.Header.Set("Traceparent", fmt.Sprintf("00-%s-%s-01", trace, span))
+	// X-Trae-Request-ID 是 v5/generate 的**必填头**：缺它上游一律回
+	// 400 {"code":4001,"message":"invalid request"}（2026-12-28 真机二分定位：
+	// 同账号同体同密文，仅删此头即从 200 变 4001；其余头逐一叠加/删除均无此效应）。
+	// 与 X-Custom-Trace-Id 不是一回事：后者是我们自己的链路追踪 id。
+	req.Header.Set("X-Trae-Request-ID", fmt.Sprintf("%d", time.Now().UnixNano()))
 	req.Header.Set("X-Request-Pin", pin)
 	req.Header.Set("X-Requested-At", at)
 	req.Header.Set("X-Requested-At-Ms", fmt.Sprintf("%d", time.Now().UnixMilli()))
