@@ -308,6 +308,8 @@ const (
 	ErrUpstream                      // 上游任务级失败（如异步生图任务 FAILED/CANCELED）→ 不换号、不罚账号
 	ErrEndpointRejected              // 上游端点级前置拒绝（Trae access_rejected 等）→ 不罚号、不轮换，
 	//                                 触发模型降级链换备胎，避免原样透传到客户端
+	ErrChannelUnavailable            // 渠道级不可用（如 workbuddyai 缺 device_token）→ 不罚号、不轮换、不冷却，
+	//                                 触发模型降级链换备胎，避免 502 透传到客户端
 )
 
 func (k ErrKind) String() string {
@@ -346,6 +348,8 @@ func (k ErrKind) String() string {
 		return "upstream"
 	case ErrEndpointRejected:
 		return "endpoint_rejected"
+	case ErrChannelUnavailable:
+		return "channel_unavailable"
 	default:
 		return "none"
 	}

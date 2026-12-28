@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -117,12 +116,10 @@ func chatHeaders(req *http.Request, a *auth.Auth, conv, turn string) error {
 	req.Header.Set("X-Domain", wbaiDomain)
 	injectAttributionWBAI(req)
 	// X-Device-Token：腾讯图灵盾设备风控令牌（owner 12-28 批准加入，task #wild-work:#31）。
-	// token 由 owner 侧真实客户端按账号生成并推送，存在 a.Extra["device_token"]；缺失时
-	// 拒绝发送（不允许裸奔被封号），非空时注入头。
+	// token 由 owner 侧真实客户端按账号生成并推送，存在 a.Extra["device_token"]。
+	// 缺失检查已在 chatStreamOnce 前置，这里直接注入。
 	if v := a.Extra["device_token"]; v != "" {
 		req.Header.Set("X-Device-Token", v)
-	} else {
-		return errors.New("workbuddyai: missing X-Device-Token in account Extra; refuse to send without device token")
 	}
 	// 会话头族按三层语义分层（见同目录 convheaders.go）：
 	//	X-Conversation-ID         会话级（带连字符 UUID，官方抓包形态）
@@ -316,6 +313,11 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 
 // chatStreamOnce 单次对话请求（不做重试）。
 func (c *Client) chatStreamOnce(a *auth.Auth, prepared []byte, conv, turn string) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	// 缺 device_token 时不发请求，但返回渠道级可降级错误（走降级链换备胎，
+	// 而不是 502 透传），不罚号不冷却。
+	if v := a.Extra["device_token"]; v == "" {
+		return nil, 0, nil, &provider.Error{Kind: provider.ErrChannelUnavailable, Status: 0, Msg: "missing X-Device-Token in account Extra; refuse to send without device token"}
+	}
 	req, err := http.NewRequest(http.MethodPost, c.base()+EpChat, bytes.NewReader(prepared))
 	if err != nil {
 		return nil, 0, nil, err

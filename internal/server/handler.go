@@ -1080,7 +1080,7 @@ type rotationResult struct {
 // 其余错误不换模型：内容类/请求类错误换模型必然复现（换模型只是白烧备胎额度），
 // 5xx/登录态问题换模型也治不了本，原样透传让客户端与运维看到真实原因。
 func fallbackWorthy(kind provider.ErrKind) bool {
-	return kind == provider.ErrHardCredit || kind == provider.ErrSoftRate || kind == provider.ErrEndpointRejected
+	return kind == provider.ErrHardCredit || kind == provider.ErrSoftRate || kind == provider.ErrEndpointRejected || kind == provider.ErrChannelUnavailable
 }
 
 // serveRotation：chatCompletions 的轮转选号 + 上游交互 + 耗尽出口段（原代码整体
@@ -1286,6 +1286,17 @@ rotationLoop:
 				// 降级链形同虚设。现在：不罚号、不轮换、不冷却，记下错误后退出轮转，
 				// 交回调用方按降级链换备胎渠道（见 handler.fallbackWorthy）。
 				log.Printf("upstream endpoint rejected platform=%s uid=%s model=%s status=%d body=%s（端点级拒绝：不罚号、不轮换，交降级链换备胎）",
+					rt.Kind, acct.UID, model, status, truncateBody(respBody))
+				lastErr = fmt.Errorf("upstream %s (http %d): %s", kind, status, truncateBody(respBody))
+				lastStatus = status
+				lastBody = respBody
+				lastKind = kind
+				break rotationLoop
+			case provider.ErrChannelUnavailable:
+				// 渠道级不可用（如 workbuddyai 缺 X-Device-Token）：属配置问题，
+				// 与凭证/额度/频率无关 —— 不罚号、不轮换、不冷却，记下错误后退出轮转，
+				// 交回调用方按降级链换备胎渠道（见 handler.fallbackWorthy）。
+				log.Printf("upstream channel unavailable platform=%s uid=%s model=%s status=%d body=%s（渠道级不可用：不罚号、不轮换，交降级链换备胎）",
 					rt.Kind, acct.UID, model, status, truncateBody(respBody))
 				lastErr = fmt.Errorf("upstream %s (http %d): %s", kind, status, truncateBody(respBody))
 				lastStatus = status
