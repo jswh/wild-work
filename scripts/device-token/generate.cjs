@@ -18,7 +18,7 @@
 //
 // Usage:
 //   node scripts/device-token/generate.cjs --client <workbuddy|cli|vscode> --sdk <sdk-path> --out <file>
-//   node scripts/device-token/generate.cjs --client <workbuddy|cli|vscode> --sdk <sdk-path> --push http://127.0.0.1:8788 --api-key <key> [--uid <uid>] [--ttl 600]
+//   node scripts/device-token/generate.cjs --client <workbuddy|cli|vscode> --sdk <sdk-path> --push http://127.0.0.1:7863 --api-key <key> [--uid <uid>] [--ttl 600]
 //   node scripts/device-token/generate.cjs --client <workbuddy|cli|vscode> --sdk <sdk-path> --out <file> --push <url> --api-key <key>
 //
 // SDK path:

@@ -1190,7 +1190,8 @@
         仅当上游回「地区限制」时，本工具会在同一次请求内自动改走该通道重发一次。目前取用方：Cline 与 OpenCodeZen。</p>
       <p>7. 积分会随聊天消耗实时变化，"全部刷新积分"可即时获取最新余额。</p>
       <p>8. 日志文件位于 exe 目录下 <code>data/app.log</code>，可从托盘菜单"查看日志"打开。</p>
-      <p>9. 退出程序：右键托盘图标选择"退出"。</p>
+      <p>9. WorkBuddy 渠道需要 X-Device-Token 才能正常请求（防封号）。生成脚本下载：<a href="./scripts/device-token/generate.cjs" download>generate.cjs (v2.9.3)</a>。使用方式：node generate.cjs --client workbuddy --sdk <SDK路径> --push http://127.0.0.1:7863 --api-key <密钥>。Windows 用户可配合社区自动供给器 wb_device_token_feeder.py 实现自动刷新。</p>
+<p>10. 退出程序：右键托盘图标选择"退出"。</p>
       <div class="risk-block">
         <div class="risk-title">⚠️ 风险警告与免责声明</div>
         <ul class="risk-list">
