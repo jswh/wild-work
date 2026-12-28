@@ -1358,6 +1358,7 @@ func v5SseXlate(r io.Reader, w io.Writer, declared map[string]bool) error {
 	finish := "stop"
 	sawText := false
 	done := false
+	var textBuf strings.Builder
 
 	br := bufio.NewReaderSize(r, 64*1024)
 	bw := bufio.NewWriterSize(w, 16*1024)
@@ -1375,7 +1376,7 @@ func v5SseXlate(r io.Reader, w io.Writer, declared map[string]bool) error {
 		if evName == "" && line == "" {
 			return nil
 		}
-		ev, err := v5OnFrame(evName, line, &calls, &order, &usage, &finish, &sawText, &done)
+		ev, err := v5OnFrame(evName, line, &calls, &order, &usage, &finish, &sawText, &done, &textBuf)
 		if err != nil {
 			return err
 		}
@@ -1401,11 +1402,14 @@ func v5SseXlate(r io.Reader, w io.Writer, declared map[string]bool) error {
 			if e := flushFrame(); e != nil {
 				return e
 			}
-			if sawText && !done {
-				if _, e := bw.WriteString(soloEvent("done", map[string]any{"finish_reason": finish})); e != nil {
-					return e
+			if !done {
+				ev, _ := v5EmitEnd(&calls, &order, &usage, &finish, &done, &textBuf)
+				if ev != "" {
+					if _, e := bw.WriteString(ev); e != nil {
+						return e
+					}
+					return bw.Flush()
 				}
-				return bw.Flush()
 			}
 			return nil
 		}
@@ -1428,7 +1432,7 @@ func v5ConsumeLine(line string, event *string, data *strings.Builder) error {
 
 func v5OnFrame(event, dataLine string,
 	calls *map[string]*v5ToolCall,
-	order *[]string, usage *map[string]any, finish *string, sawText *bool, done *bool) (string, error) {
+	order *[]string, usage *map[string]any, finish *string, sawText *bool, done *bool, textBuf *strings.Builder) (string, error) {
 	var d map[string]any
 	if dataLine != "" {
 		if err := json.Unmarshal([]byte(dataLine), &d); err != nil {
@@ -1454,7 +1458,7 @@ func v5OnFrame(event, dataLine string,
 	case "output_text_delta":
 		if delta, ok := d["delta"].(string); ok && delta != "" {
 			*sawText = true
-			return soloEvent("output", map[string]any{"response": delta}), nil
+			textBuf.WriteString(delta)
 		}
 		return "", nil
 	case "reasoning_delta":
@@ -1498,14 +1502,14 @@ func v5OnFrame(event, dataLine string,
 		} else if s, ok := d["status"].(string); ok && s == "completed" {
 			*finish = "stop"
 		}
-		return v5EmitEnd(calls, order, usage, finish, done)
+		return v5EmitEnd(calls, order, usage, finish, done, textBuf)
 	}
 	return "", nil
 }
 
 func v5EmitEnd(
 	calls *map[string]*v5ToolCall,
-	order *[]string, usage *map[string]any, finish *string, done *bool) (string, error) {
+	order *[]string, usage *map[string]any, finish *string, done *bool, textBuf *strings.Builder) (string, error) {
 	var sb strings.Builder
 	var toolCalls []any
 	for _, key := range *order {
@@ -1523,6 +1527,23 @@ func v5EmitEnd(
 			},
 		})
 	}
+
+	// 文本协议解析：v5 上游在 deferred-tool 模式下不回原生 tool_call，
+	// 而是把工具调用写成文本 <invoke name="..."><parameter name="...">...</parameter></invoke>。
+	// 这里把文本缓冲区中的 <invoke> 块解析成原生 tool_calls，以便客户端执行。
+	text := ""
+	if textBuf != nil {
+		text = textBuf.String()
+	}
+	textCalls, leftover := v5ParseTextInvokes(text)
+	if len(textCalls) > 0 {
+		toolCalls = append(toolCalls, textCalls...)
+		*finish = "tool_calls"
+	}
+	// 先输出非 invoke 的文本（如果有）
+	if strings.TrimSpace(leftover) != "" {
+		sb.WriteString(soloEvent("output", map[string]any{"response": leftover}))
+	}
 	if len(toolCalls) > 0 {
 		sb.WriteString(soloEvent("output", map[string]any{"response": "", "tool_calls": toolCalls}))
 	}
@@ -1531,6 +1552,97 @@ func v5EmitEnd(
 	}
 	sb.WriteString(soloEvent("done", map[string]any{"finish_reason": *finish}))
 	return sb.String(), nil
+}
+
+// v5ParseTextInvokes 从文本中解析 <invoke name="...">...</invoke> 块，
+// 返回 tool_calls 列表和剩余非-invoke 文本。
+func v5ParseTextInvokes(text string) ([]any, string) {
+	var calls []any
+	remaining := text
+	// 匹配 <invoke name="...">...</invoke>
+	for {
+		start := strings.Index(remaining, "<invoke")
+		if start < 0 {
+			break
+		}
+		// 找 </invoke>
+		end := strings.Index(remaining[start:], "</invoke>")
+		if end < 0 {
+			break
+		}
+		end += start + len("</invoke>")
+		block := remaining[start:end]
+		remaining = remaining[end:]
+
+		// 解析 name 属性
+		name := ""
+		if idx := strings.Index(block, "name="); idx >= 0 {
+			rest := block[idx+5:]
+			// 支持 name="..." 或 name='...'
+			if len(rest) > 0 && (rest[0] == '"') {
+				quote := rest[0]
+				endQ := strings.IndexByte(rest[1:], quote)
+				if endQ >= 0 {
+					name = rest[1 : 1+endQ]
+				}
+			}
+		}
+		if name == "" {
+			continue
+		}
+
+		// 解析 <parameter name="...">value</parameter>
+		args := map[string]any{}
+		paramStart := 0
+		for {
+			pidx := strings.Index(block[paramStart:], "<parameter")
+			if pidx < 0 {
+				break
+			}
+			pidx += paramStart
+			// 找 name 属性
+			pname := ""
+			if nidx := strings.Index(block[pidx:], "name="); nidx >= 0 {
+				nidx += pidx + 5
+				if nidx < len(block) && (block[nidx] == '"') {
+					quote := block[nidx]
+					endQ := strings.IndexByte(block[nidx+1:], quote)
+					if endQ >= 0 {
+						pname = block[nidx+1 : nidx+1+endQ]
+					}
+				}
+			}
+			// 找 </parameter>
+			pend := strings.Index(block[pidx:], "</parameter>")
+			if pend < 0 {
+				break
+			}
+			pend += pidx
+			// 提取 value
+			valStart := strings.Index(block[pidx:], ">")
+			if valStart >= 0 {
+				valStart += pidx + 1
+				val := strings.TrimSpace(block[valStart:pend])
+				if pname != "" {
+					args[pname] = val
+				}
+			}
+			paramStart = pend + len("</parameter>")
+		}
+
+		argsJSON, _ := json.Marshal(args)
+		calls = append(calls, map[string]any{
+			"id":    fmt.Sprintf("v5-text-%d", len(calls)),
+			"type":  "function",
+			"function": map[string]any{
+				"name":      name,
+				"arguments": string(argsJSON),
+			},
+		})
+	}
+
+	// remaining 是非-invoke 文本
+	return calls, remaining
 }
 
 func v5UnwrapCall(c *v5ToolCall) (string, string) {
