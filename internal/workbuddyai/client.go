@@ -31,7 +31,7 @@ type Client struct {
 	// IdleTimeout 聊天 SSE 流中空闲超时（StreamHTTP 无总时长上限，靠本字段兜底
 	// 「上游中途卡死」）。<=0 表示禁用（测试用）。
 	IdleTimeout time.Duration
-	Base       string // 默认 https://www.workbuddy.ai
+	Base        string // 默认 https://www.workbuddy.ai
 }
 
 // New 生产默认。配置连接池减少 TLS 握手。
@@ -52,7 +52,7 @@ func NewWithTimeout(timeout time.Duration) *Client {
 	return &Client{
 		HTTP:        &http.Client{Timeout: timeout, Transport: tr},
 		StreamHTTP:  &http.Client{Transport: tr}, // 共用 Transport（连接池复用），不设 Timeout
-		IdleTimeout: idle.DefaultTimeout,          // 流中空闲监控兜底（见 internal/idle）
+		IdleTimeout: idle.DefaultTimeout,         // 流中空闲监控兜底（见 internal/idle）
 		Base:        WBAIHost,
 	}
 }
@@ -118,7 +118,9 @@ func chatHeaders(req *http.Request, a *auth.Auth, conv, turn string) error {
 	// X-Device-Token：腾讯图灵盾设备风控令牌（owner 12-28 批准加入，task #wild-work:#31）。
 	// token 由 owner 侧真实客户端按账号生成并推送，存在 a.Extra["device_token"]。
 	// 缺失检查已在 chatStreamOnce 前置，这里直接注入。
-	if v := a.Extra["device_token"]; v != "" {
+	// 读取走 deviceTokenOf（锁内快照）：PUT /settings/device-token 端点会并发改同一张 map，
+	// 裸读会触发 "concurrent map read and map write" fatal error（不可 recover，进程直接死）。
+	if v := deviceTokenOf(a); v != "" {
 		req.Header.Set("X-Device-Token", v)
 	}
 	// 会话头族按三层语义分层（见同目录 convheaders.go）：
@@ -313,9 +315,9 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 
 // chatStreamOnce 单次对话请求（不做重试）。
 func (c *Client) chatStreamOnce(a *auth.Auth, prepared []byte, conv, turn string) (rc io.ReadCloser, status int, respBody []byte, err error) {
-	// 缺 device_token 时不发请求，但返回渠道级可降级错误（走降级链换备胎，
+	// 缺 device_token（或已过期）时不发请求，但返回渠道级可降级错误（走降级链换备胎，
 	// 而不是 502 透传），不罚号不冷却。
-	if v := a.Extra["device_token"]; v == "" {
+	if v := deviceTokenOf(a); v == "" {
 		return nil, 0, nil, &provider.Error{Kind: provider.ErrChannelUnavailable, Status: 0, Msg: "missing X-Device-Token in account Extra; refuse to send without device token"}
 	}
 	req, err := http.NewRequest(http.MethodPost, c.base()+EpChat, bytes.NewReader(prepared))

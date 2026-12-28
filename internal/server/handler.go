@@ -23,6 +23,7 @@ import (
 	"wild-work/internal/pool"
 	"wild-work/internal/provider"
 	"wild-work/internal/upstream"
+	"wild-work/internal/workbuddyai"
 	// 别名 statsEngine：与运行统计引擎包名一致（本包无同名局部变量，别名仅为与 app 包对齐可读）
 	statsEngine "wild-work/internal/stats"
 )
@@ -533,29 +534,40 @@ func (h *Handler) setDeviceTokenForAccounts(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
+	// ttl 上限 1 小时：设备令牌本就分钟级有效期，超长说明调用方口径错了，
+	// 放任会把「快过期的 token」当成长效 token 用。
+	if ttl > 3600 {
+		ttl = 3600
+	}
+	expiresAt := time.Now().Add(time.Duration(ttl) * time.Second).Unix()
 	updated := 0
 	for _, u := range targets {
 		acct := rt.Pool.AuthByUID(u)
 		if acct == nil {
 			continue
 		}
-		if acct.Extra == nil {
-			acct.Extra = map[string]string{}
-		}
-		acct.Extra["device_token"] = token
-		if err := acct.SaveAtomic(); err != nil {
+		// 一次持锁写两个键并原子落盘（12-28 审出）：
+		//  ① 裸写 map 与请求路径裸读并发 ⇒ Go 的 "concurrent map read and map write"
+		//     fatal error（不可 recover ⇒ 整个进程死）；
+		//  ② ttl 必须真用起来：token 有效期只有 5–10 分钟，过期值照发，
+		//     上游可能按「无有效设备证明」处置（风险：账号 refresh token 被吊销）。
+		if err := acct.SetExtrasAndSave(map[string]string{
+			workbuddyai.ExtraDeviceToken:          token,
+			workbuddyai.ExtraDeviceTokenExpiresAt: strconv.FormatInt(expiresAt, 10),
+		}); err != nil {
 			log.Printf("device_token save failed uid=%s err=%v", u, err)
 			http.Error(w, "save failed: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		updated++
-		log.Printf("device_token set uid=%s (ttl=%d)", u, ttl)
+		log.Printf("device_token set uid=%s ttl=%d expires_at=%d", u, ttl, expiresAt)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
-		"updated": updated,
-		"ttl":     ttl,
+		"updated":    updated,
+		"ttl":        ttl,
+		"expires_at": expiresAt,
 	})
 }
 

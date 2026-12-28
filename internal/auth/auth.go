@@ -102,6 +102,49 @@ func (a *Auth) RefreshTokenValue() string {
 	return a.RefreshToken
 }
 
+// ExtraValue 锁内读取 Extra 的某个键（并发安全快照）。
+//
+// 用途：请求路径读 Extra（如 workbuddyai 的 device_token）时不能用裸 map 读——
+// 写路径（PUT /settings/device-token）会改同一张 map，裸读会触发
+// "concurrent map read and map write" fatal error（不可 recover，整个进程死）。
+func (a *Auth) ExtraValue(key string) string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.Extra[key]
+}
+
+// ExtraSnapshot 锁内快照若干 Extra 键（一次读齐，避免同一语义的两个键分两次读
+// 拿到不同代的值）。
+func (a *Auth) ExtraSnapshot(keys ...string) map[string]string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		out[k] = a.Extra[k]
+	}
+	return out
+}
+
+// SetExtrasAndSave 在一次持锁内写入若干 Extra 键并原子落盘。
+//
+// 持锁跨越「写 map + 写文件」两段，避免：
+//
+//	① 请求路径裸读 map 与本写并发（fatal error）；
+//	② SaveAtomic 读到写了一半的 Extra（如 token 已写但过期时间未写）。
+//
+// 只增不减：旧调用方不需要改动即可照旧用 Extra（裸读），但**新增写入请走本方法**。
+func (a *Auth) SetExtrasAndSave(kv map[string]string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.Extra == nil {
+		a.Extra = map[string]string{}
+	}
+	for k, v := range kv {
+		a.Extra[k] = v
+	}
+	return a.saveAtomicLocked()
+}
+
 // NeedsRefreshLocked 是 NeedsRefresh 的持锁内部版本；调用方必须已持有读/写锁。
 func (a *Auth) NeedsRefreshLocked(within time.Duration) bool {
 	if a.ExpiresAt <= 0 {
