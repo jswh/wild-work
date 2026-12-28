@@ -3,6 +3,8 @@ package traework
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1081,18 +1083,43 @@ func v5BuildBody(src []byte, model string, tools []agentOfferedTool, effort stri
 	runID := "arun_" + randHex(10)
 
 	// tools 声明为 MCP deferred tools。
+	//
+	// ⚠️ mcp_tools 的**形状**必须是 server 包装：{"server_name":..,"server_label":..,
+	// "defer_loading":bool,"tools":[...]}。先前把工具条目直接铺在 mcp_tools 数组里
+	// （无 server 包装），上游一律 400 {"code":4001,"message":"invalid request"}
+	// ——2026-12-28 真机二分定位：同账号同密文，仅把 mcp_tools 换成 server 包装
+	// 即从 4001 变 200；「整段去掉 capabilities」也是 200，说明是形状非法而非
+	// 字段缺失（缺字段上游宽容，错形状上游拒绝）。
+	//
+	// available_tool_list 放**带前缀的完整标签**（mcp_codex_<tool>），
+	// mcp_tool_names 放**裸工具名**（codex 服务器下的短名）——与社区
+	// build_mcp_capabilities 的 bijective 映射一致：上游按完整标签挂载工具、
+	// 按裸名在流里回指。
 	clientToolNames := []string{}
-	mcpTools := []map[string]any{}
-	availableToolList := []string{"ToolSearch", "DeferExecuteTool"}
+	mcpToolDefs := []map[string]any{}
+	availableToolList := []string{}
 	for _, t := range tools {
 		clientToolNames = append(clientToolNames, t.name)
-		mcpTools = append(mcpTools, map[string]any{
-			"name":        t.name,
-			"label":       nil,
-			"full_label":  t.name,
+		fullLabel := v5MCPPrefix + v5SafeToolName(t.name)
+		mcpToolDefs = append(mcpToolDefs, map[string]any{
+			"name":        v5SafeToolName(t.name),
+			"label":       v5SafeToolName(t.name),
+			"full_label":  fullLabel,
 			"description": t.description,
 			"input_schema": t.schema,
 		})
+		availableToolList = append(availableToolList, fullLabel)
+	}
+	mcpTools := []map[string]any{}
+	if len(mcpToolDefs) > 0 {
+		mcpTools = []map[string]any{
+			{
+				"server_name":   v5MCPServerName,
+				"server_label":  v5MCPServerName,
+				"defer_loading": false,
+				"tools":         mcpToolDefs,
+			},
+		}
 	}
 	if len(tools) == 0 {
 		availableToolList = []string{}
@@ -1125,7 +1152,7 @@ func v5BuildBody(src []byte, model string, tools []agentOfferedTool, effort stri
 			},
 			"capabilities": map[string]any{
 				"available_tool_list": availableToolList,
-				"mcp_tool_names":      map[string]any{"client": clientToolNames},
+				"mcp_tool_names":      map[string]any{v5MCPServerName: clientToolNames},
 				"mcp_tools":           mcpTools,
 			},
 		},
@@ -1151,6 +1178,30 @@ func v5BuildBody(src []byte, model string, tools []agentOfferedTool, effort stri
 		},
 	}
 	return mustJSON2bytes(body)
+}
+
+// v5SafeToolName 把客户端工具名规范成 MCP 工具可用标识（非字母数字下划线→下划线，
+// 长度上限 48；超长时尾部接 6 位 sha1 摘要避免截断碰撞）。
+// 与社区 _sanitize_tool_name 同口径。
+func v5SafeToolName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	s := strings.Trim(b.String(), "_")
+	if s == "" {
+		s = "tool"
+	}
+	if len(s) > 48 {
+		sum := sha1.Sum([]byte(name))
+		s = s[:41] + "_" + hex.EncodeToString(sum[:])[:6]
+	}
+	return s
 }
 
 // effortLevelOf 把客户端 reasoning_effort 值映射为 v5 等级。
@@ -1507,6 +1558,11 @@ func v5UnwrapCall(c *v5ToolCall) (string, string) {
 		case nil:
 			argsObj = map[string]any{}
 		}
+	}
+	// 还原客户端工具名：上游按挂载时的完整标签回指（mcp_codex_<name>），
+	// 客户端只认自己声明的裸名，不还原就是“未知工具”。
+	if strings.HasPrefix(name, v5MCPPrefix) {
+		name = strings.TrimPrefix(name, v5MCPPrefix)
 	}
 	if name == "" {
 		return "", ""

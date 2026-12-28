@@ -45,6 +45,13 @@ const (
 	V5ClientVersion = "3.4.44"
 	V5ClientCode   = "20261222"
 	EpV5Generate   = "/api/agent/v5/generate"
+
+	// v5 的 MCP 工具挂载：客户端声明的工具以「外部 MCP 服务器」形态挂上去。
+	// 服务器名固定 codex（与官方客户端一致）；工具的完整标签带前缀
+	// mcp_codex_<name>，裸名用于流里回指（bijective 映射，见社区
+	// build_mcp_capabilities）。
+	v5MCPServerName = "codex"
+	v5MCPPrefix     = "mcp_codex_"
 )
 
 const DefaultConfigName = "glm-5.2"
