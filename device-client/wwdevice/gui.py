@@ -23,7 +23,14 @@ from .config import Config, default_config_path
 from .engine import Engine
 from .instance import SingleInstance
 from .signer import FakeSigner, Signer
-from .viewmodel import account_rows, can_operate, connection_status, settings_view, summary
+from .viewmodel import (
+    account_rows,
+    can_operate,
+    connection_status,
+    mask_key,
+    settings_view,
+    summary,
+)
 
 try:  # 延迟/容错导入：无 libtk 时不拖垮模块导入
     import tkinter as tk
@@ -223,9 +230,10 @@ class SettingsDialog:
         self.vars["poll_seconds"] = tk.StringVar()
         self.vars["autostart"] = tk.BooleanVar()
         self._row(frm, "网关地址", tk.Entry(frm, textvariable=self.vars["ww_url"]))
-        # API Key：眼睛 + 复制
+        # API Key：眼睛 + 复制（单一 StringVar 绑定，避免 delete/insert 与变量脱钩）
         keyrow = ttk.Frame(frm)
-        self.key_entry = tk.Entry(keyrow, textvariable=tk.StringVar(), show="*")
+        self._key_var = tk.StringVar()
+        self.key_entry = tk.Entry(keyrow, textvariable=self._key_var, show="*")
         self.key_entry.pack(side="left", fill="x", expand=True)
         self.eye = tk.BooleanVar(value=False)
         ttk.Checkbutton(keyrow, text="👁", variable=self.eye, command=self._toggle_key).pack(side="left")
@@ -263,8 +271,7 @@ class SettingsDialog:
         self.vars["poll_seconds"].set(str(view["poll_seconds"]))
         self.vars["autostart"].set(bool(view["autostart"]))
         self._plain_key = self.cfg.api_key
-        self.key_entry.delete(0, "end")
-        self.key_entry.insert(0, view["api_key"])  # 默认脱敏
+        self._key_var.set(view["api_key"])  # 默认脱敏
         for ch, v in self.channel_vars.items():
             v.set(ch in view["channels"])
         for ch, v in self.sdk_vars.items():
@@ -273,24 +280,15 @@ class SettingsDialog:
     def _toggle_key(self) -> None:
         self.reveal = bool(self.eye.get())
         self.key_entry.config(show="" if self.reveal else "*")
-        cur = self.key_entry.get()
         # 隐藏态显示脱敏串；展开态给明文（只活在本次交互）。
-        from .viewmodel import mask_key
-
-        self.key_entry.delete(0, "end")
-        if self.reveal:
-            self.key_entry.insert(0, self._plain_key)
-        else:
-            self.key_entry.insert(0, mask_key(self._plain_key))
+        self._key_var.set(self._plain_key if self.reveal else mask_key(self._plain_key))
 
     def _copy_key(self) -> None:
         self.win.clipboard_clear()
         self.win.clipboard_append(self._plain_key)  # 复制真值到剪贴板（不写日志）
 
     def _save(self) -> None:
-        from .viewmodel import mask_key
-
-        entered = self.key_entry.get()
+        entered = self._key_var.get()
         # 用户没改（仍是脱敏串）则保留原 key；否则用新输入。
         apikey = self._plain_key if entered == mask_key(self._plain_key) else entered
         self.cfg.ww_url = self.vars["ww_url"].get().strip()
