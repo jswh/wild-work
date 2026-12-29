@@ -39,6 +39,7 @@ class AccountState:
     backoff_until: float = 0.0
     backoff_level: int = 0
     last_error: str = ""
+    last_sign_at: float = 0.0
 
 
 class Engine:
@@ -135,6 +136,7 @@ class Engine:
             st.backoff_until = 0.0
             st.backoff_level = 0
             st.last_error = ""
+            st.last_sign_at = now
             self._set_status(st, now)
             results.append({"channel": t.channel, "uid": t.uid, "action": "signed"})
 
