@@ -108,13 +108,20 @@ func BillingHeaders(req *http.Request, a *auth.Auth) {
 // RefreshHeaders refresh 端点专属头（X-Refresh-Token 只允许出现在这里）。
 // **调用方必须持有 a.Lock()**（本函数直接读 a.RefreshToken，不加锁——
 // 若调用方未持锁，与 keepalive 刷新写回构成数据竞争）。
-func RefreshHeaders(req *http.Request, a *auth.Auth) {
+// deviceToken 由调用方闸外算好传入（取 token 要拿读锁，不能在持写锁期间再取）；
+// 空串则不带。
+func RefreshHeaders(req *http.Request, a *auth.Auth, deviceToken string) {
 	CommonHeaders(req, a)
 	req.Header.Set("X-Refresh-Token", a.RefreshToken)
 	if a.EnterpriseID != "" {
 		req.Header.Set("X-Enterprise-Id", a.EnterpriseID)
 	}
 	req.Header.Set("X-Auth-Refresh-Source", "plugin")
+	// 刷新请求同样携带设备令牌：上游风控按「建立会话时的设备」绑定登录态，
+	// 刷新时不带 token 会把会话留在「无设备」状态（hub DEVICE-TOKEN.md §3）。
+	if deviceToken != "" {
+		req.Header.Set("X-Device-Token", deviceToken)
+	}
 }
 
 // injectAttribution 注入归属头——按官方桌面客户端的实际取值（R117）：

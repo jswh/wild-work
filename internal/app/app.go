@@ -33,6 +33,7 @@ import (
 	"wild-work/internal/lingxi"
 	"wild-work/internal/login"
 	logincodearts "wild-work/internal/login_codearts"
+	"wild-work/internal/upstream"
 	"wild-work/internal/login_comate"
 	logindeepai "wild-work/internal/login_deepai"
 	logindoubao "wild-work/internal/login_doubao"
@@ -861,6 +862,7 @@ func init() {
 	loginFlows[provider.WorkBuddy] = &loginFlow{
 		Start: func(c *http.Client, sp string) (string, error) {
 			ep := login.EndpointsForRegion(regionForLogin)
+			ep.DeviceToken = loginDeviceTokenCN
 			url, err := login.Start(c, sp, ep)
 			if err != nil {
 				return "", err
@@ -871,7 +873,9 @@ func init() {
 			return url, nil
 		},
 		Poll: func(c *http.Client, sp string) (func(*App) error, bool, error) {
-			r, err := login.Poll(c, sp, login.EndpointsForRegion(regionForLogin))
+			ep := login.EndpointsForRegion(regionForLogin)
+			ep.DeviceToken = loginDeviceTokenCN
+			r, err := login.Poll(c, sp, ep)
 			if err != nil {
 				if errors.Is(err, login.ErrPending) {
 					return nil, true, nil
@@ -1062,6 +1066,38 @@ func wrapPoll[R any](
 // 由 App 在发起登录前写入，避免把 region 塞进每张表的函数签名。
 var regionForLogin = "cn"
 
+// loginDeviceTokenCN 重登时随国内版登录请求携带的设备令牌（login.Endpoints.DeviceToken）。
+// 上游风控按「建立会话时的设备」绑定登录态：无 token 会话事后补推不重置校验状态，
+// 必须重登且登录请求自带 token。来源：渠道内现成的有效 token（客户端已为存量 uid 续签）。
+// 与 regionForLogin 同款模式：StartLoginFor 发起前写入。
+var loginDeviceTokenCN string
+
+// cnLoginDeviceToken 取国内版渠道当前有效的一条设备令牌（多账号时取剩余寿命最长者）。
+// 找不到返回空串，登录退回无 token 行为。
+func cnLoginDeviceToken(a *App) string {
+	auths, err := auth.LoadWorkBuddyDir(a.cfg.AuthDir, "cn")
+	if err != nil {
+		return ""
+	}
+	best, bestExp := "", int64(0)
+	now := time.Now().Unix()
+	for _, au := range auths {
+		tok := upstream.DeviceTokenOf(au)
+		if tok == "" {
+			continue
+		}
+		snap := au.ExtraSnapshot(upstream.ExtraDeviceTokenExpiresAt)
+		exp, perr := strconv.ParseInt(snap[upstream.ExtraDeviceTokenExpiresAt], 10, 64)
+		if perr != nil || exp <= 0 {
+			exp = now // 无过期信息按有效处理，与 deviceTokenOf 同口径
+		}
+		if exp >= bestExp {
+			best, bestExp = tok, exp
+		}
+	}
+	return best
+}
+
 // lobsterAICallbackPort LobsterAI 回调端口（0=随机）；由 App 发起登录前写入。
 // 写入点与 regionForLogin 同款（见 loginFlows[provider.LobsterAI] 的 Start）。
 var lobsterAICallbackPort int
@@ -1144,6 +1180,9 @@ func (a *App) StartLoginFor(kind string) (string, error) {
 		return flow.DisplayURL, nil
 	}
 	regionForLogin = a.cfg.Region
+	if !strings.EqualFold(strings.TrimSpace(a.cfg.Region), "global") {
+		loginDeviceTokenCN = cnLoginDeviceToken(a)
+	}
 	a.muLogin.Lock()
 	if a.loginBusy {
 		a.muLogin.Unlock()

@@ -167,6 +167,11 @@ type Client struct {
 	// 「上游中途卡死」）。<=0 表示禁用（测试用）。
 	IdleTimeout time.Duration
 
+	// DeviceTokenGateDisabled 关闭国内版 chat 的设备令牌闸门（急停用）：缺/过期
+	// token 也照发（不带头），有 token 仍带。默认 false = 闸门开。接线见
+	// config.Upstream.DisableCNDeviceTokenGate。
+	DeviceTokenGateDisabled bool
+
 	ChatBaseCN      string
 	BillingBaseCN   string
 	ChatBaseGlobal  string
@@ -270,6 +275,8 @@ func (c *Client) doJSONWith(client *http.Client, req *http.Request) (json.RawMes
 // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
 // 调用方负责 SaveAtomic。全程持 a 锁，防止并发 SaveAtomic 读半更新 token。
 func (c *Client) RefreshToken(a *auth.Auth) error {
+	// 闸外先取设备令牌：取 token 要拿读锁，不能在持写锁期间再取（防死锁）。
+	deviceTok := deviceTokenOf(a)
 	a.Lock()
 	defer a.Unlock()
 	oldRefresh := a.RefreshToken
@@ -284,7 +291,7 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 	if err != nil {
 		return err
 	}
-	RefreshHeaders(req, a)
+	RefreshHeaders(req, a, deviceTok)
 	data, err := c.doJSON(req)
 	if err != nil {
 		log.Printf("workbuddy refresh failed uid=%s err=%v", a.UID, err)
@@ -320,10 +327,12 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 // 非 2xx 时 rc 为 nil、body 为上游响应体（供调用方 Classify(status, string(body))）、err 为 nil；
 // 只有传输层失败才返回 err。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
-	// 缺 device_token（或已过期）时不发请求，但返回渠道级可降级错误（走降级链换备胎，
+	// 缺 device_token（或已过期）时默认不发请求，返回渠道级可降级错误（走降级链换备胎，
 	// 而不是 502 透传），不罚号不冷却。与 workbuddyai 行为一致。
+	// 闸门可关（DeviceTokenGateDisabled，急停/回退旧行为）：关闸后无 token 照发，
+	// 有 token 仍带（不因关闸丢弃有效 token）。
 	tok := deviceTokenOf(a)
-	if tok == "" {
+	if tok == "" && !c.DeviceTokenGateDisabled {
 		return nil, 0, nil, &provider.Error{Kind: provider.ErrChannelUnavailable, Status: 0, Msg: "missing X-Device-Token in account Extra; refuse to send without device token"}
 	}
 	url := c.chatBase(a) + "/v2/chat/completions"
@@ -337,7 +346,9 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 	conv, turn := conversationAnchors(body)
 	ChatHeaders(req, a, conv, turn)
 	// 用闸门那一刻取到的 tok 固定头部，避免“过闸门后又恰好过期导致漏发头”（TOCTOU）。
-	req.Header.Set("X-Device-Token", tok)
+	if tok != "" {
+		req.Header.Set("X-Device-Token", tok)
+	}
 	req, cancel := idle.WithCancel(req)
 	hc := c.HTTP
 	if c.StreamHTTP != nil {

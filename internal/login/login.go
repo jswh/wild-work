@@ -32,6 +32,11 @@ type Endpoints struct {
 	Base          string // API 基址
 	Origin        string // 请求头 Origin/Referer 与浏览器登录页所在站点
 	DefaultDomain string // token 响应缺 domain 时的兜底（国际版必须非空，否则账号会被判为 CN）
+	// DeviceToken 非空时随登录请求（auth/state、auth/token、login/account）携带
+	// X-Device-Token。上游风控按「建立会话时的设备」绑定登录态：无 token 会话事后
+	// 补推不重置校验状态，必须重登且登录请求自带 token（hub DEVICE-TOKEN.md §3）。
+	// 仅国内版流程由调用方填充；留空（含国际版）不携带。
+	DeviceToken string
 }
 
 // EndpointsForRegion 按区域返回登录端点：region 为 "global" 时用国际版
@@ -86,6 +91,9 @@ func commonHeaders(req *http.Request, ep Endpoints) {
 	req.Header.Set("Origin", ep.Origin)
 	req.Header.Set("Referer", ep.Origin+"/")
 	req.Header.Set("User-Agent", clientUA)
+	if ep.DeviceToken != "" {
+		req.Header.Set("X-Device-Token", ep.DeviceToken)
+	}
 }
 
 // doJSON 发请求并解 {code,msg,data} 信封；code!=0 → error。

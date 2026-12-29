@@ -84,6 +84,48 @@ func TestChatStreamExpiredTokenRefuses(t *testing.T) {
 	}
 }
 
+// TestChatStreamGateDisabledAllowsTokenless 急停开关：DeviceTokenGateDisabled 时缺
+// token 也照发（不带 X-Device-Token 头，回退闸门前的旧行为）。
+func TestChatStreamGateDisabledAllowsTokenless(t *testing.T) {
+	hdrCh := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdrCh <- r.Header.Get("X-Device-Token")
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	c := &Client{ChatBaseCN: srv.URL, HTTP: srv.Client(), IdleTimeout: 0, DeviceTokenGateDisabled: true}
+	a := &auth.Auth{UID: "u1", AccessToken: "tok"}
+
+	rc, _, _, err := c.ChatStream(a, []byte("{}"))
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	if rc != nil {
+		rc.Close()
+	}
+	if got := <-hdrCh; got != "" {
+		t.Fatalf("tokenless chat must not carry X-Device-Token; got %q", got)
+	}
+}
+
+// TestRefreshHeadersCarriesDeviceToken refresh 请求按调用方传入携带 X-Device-Token。
+func TestRefreshHeadersCarriesDeviceToken(t *testing.T) {
+	req, _ := http.NewRequest(http.MethodPost, "https://chat.example/v2/plugin/auth/token/refresh", nil)
+	RefreshHeaders(req, &auth.Auth{Kind: "workbuddy", RefreshToken: "rt", UID: "u1"}, "v3:abc")
+	if got := req.Header.Get("X-Device-Token"); got != "v3:abc" {
+		t.Fatalf("refresh must carry X-Device-Token; got %q", got)
+	}
+
+	req2, _ := http.NewRequest(http.MethodPost, "https://chat.example/v2/plugin/auth/token/refresh", nil)
+	RefreshHeaders(req2, &auth.Auth{Kind: "workbuddy", RefreshToken: "rt", UID: "u1"}, "")
+	if got := req2.Header.Get("X-Device-Token"); got != "" {
+		t.Fatalf("refresh without token must not carry header; got %q", got)
+	}
+}
+
 // TestChatStreamSendsDeviceToken 有有效 token 时请求携带 X-Device-Token。
 func TestChatStreamSendsDeviceToken(t *testing.T) {
 	hdrCh := make(chan string, 1)
