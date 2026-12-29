@@ -322,7 +322,8 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
 	// 缺 device_token（或已过期）时不发请求，但返回渠道级可降级错误（走降级链换备胎，
 	// 而不是 502 透传），不罚号不冷却。与 workbuddyai 行为一致。
-	if v := deviceTokenOf(a); v == "" {
+	tok := deviceTokenOf(a)
+	if tok == "" {
 		return nil, 0, nil, &provider.Error{Kind: provider.ErrChannelUnavailable, Status: 0, Msg: "missing X-Device-Token in account Extra; refuse to send without device token"}
 	}
 	url := c.chatBase(a) + "/v2/chat/completions"
@@ -335,6 +336,8 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 	}
 	conv, turn := conversationAnchors(body)
 	ChatHeaders(req, a, conv, turn)
+	// 用闸门那一刻取到的 tok 固定头部，避免“过闸门后又恰好过期导致漏发头”（TOCTOU）。
+	req.Header.Set("X-Device-Token", tok)
 	req, cancel := idle.WithCancel(req)
 	hc := c.HTTP
 	if c.StreamHTTP != nil {

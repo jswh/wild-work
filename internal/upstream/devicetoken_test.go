@@ -116,6 +116,31 @@ func TestChatStreamSendsDeviceToken(t *testing.T) {
 	}
 }
 
+// TestChatStream12153ClassifiedSessionDead 端到端：12153 上游响应经 ChatStream 后仍归登录态失效。
+func TestChatStream12153ClassifiedSessionDead(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"code":12153,"msg":"Offline user session not found"}`))
+	}))
+	defer srv.Close()
+
+	c := &Client{ChatBaseCN: srv.URL, HTTP: srv.Client(), IdleTimeout: 0}
+	a := &auth.Auth{UID: "u1", AccessToken: "tok", Extra: map[string]string{ExtraDeviceToken: "v3:abc"}}
+	rc, status, respBody, err := c.ChatStream(a, []byte("{}"))
+	if rc != nil {
+		rc.Close()
+	}
+	if err != nil {
+		t.Fatalf("ChatStream transport error: %v", err)
+	}
+	if status != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", status)
+	}
+	if got := Classify(status, string(respBody)); got != ErrSessionDead {
+		t.Fatalf("Classify = %v, want ErrSessionDead", got)
+	}
+}
+
 // TestChatHeadersInjectsDeviceToken 校验 ChatHeaders 按 token 有无设置头。
 func TestChatHeadersInjectsDeviceToken(t *testing.T) {
 	withTok := &auth.Auth{UID: "u1", AccessToken: "tok", Extra: map[string]string{ExtraDeviceToken: "v3:xyz"}}
