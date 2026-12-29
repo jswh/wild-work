@@ -22,7 +22,7 @@ from .api import Api
 from .config import Config, default_config_path
 from .engine import Engine
 from .instance import SingleInstance
-from .signer import FakeSigner, Signer
+from .signer import Signer
 from .viewmodel import (
     account_rows,
     can_operate,
@@ -68,8 +68,9 @@ def build_engine(cfg: Config, demo: bool, signer: Signer | None = None) -> Engin
         return engine
     api = Api(cfg.ww_url, cfg.api_key)
     if signer is None:
-        _LOG.warning("未提供真 Signer，暂用假 Signer（真机签名在 T07）")
-        signer = FakeSigner()
+        from .frida_signer import FridaSigner
+
+        signer = FridaSigner(sdk_paths=dict(cfg.sdk_paths))
     return Engine(api, signer, list(cfg.channels), poll_seconds=cfg.poll_seconds)
 
 
