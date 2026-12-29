@@ -3,6 +3,7 @@ package deviceprofile
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -99,9 +100,31 @@ func TestStoreCorruptFileDegrades(t *testing.T) {
 	if err := Validate(p); err != nil {
 		t.Fatalf("regenerated profile invalid: %v", err)
 	}
+	// 原文件被隔离为 .corrupt-<ts>（保留现场，不就地覆写）。
+	matches, _ := filepath.Glob(bad + ".corrupt-*")
+	if len(matches) == 0 {
+		t.Fatal("corrupt file was not quarantined")
+	}
 	// 覆写后应可被正常解析。
 	if loadFile(t, dir, "workbuddyai").Accounts["u9"] == nil {
 		t.Fatal("u9 not persisted after corrupt-file recovery")
+	}
+}
+
+// TestStoreReuseFromDisk 新建 Store 实例（模拟重启）仍从磁盘复用同一 identity，不重生。
+func TestStoreReuseFromDisk(t *testing.T) {
+	dir := t.TempDir()
+	now := time.UnixMilli(1_700_000_000_000)
+	p1, err := NewStore(dir).Profile("workbuddyai", "u1", IntlVariant(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := NewStore(dir).Profile("workbuddyai", "u1", IntlVariant(), now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := diffFields(p1, p2); len(diff) != 1 || !diff["16"] {
+		t.Fatalf("fresh Store must reuse persisted identity; diff=%v", keysOf(diff))
 	}
 }
 

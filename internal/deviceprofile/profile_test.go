@@ -98,16 +98,14 @@ func TestSchemaForVariants(t *testing.T) {
 	}
 }
 
-// TestVariantInjection asserts variant-driven fields can be injected. Default
-// INTL vs CN differ only in field 13 (process exe) because both regions share
-// the same desktop version; a custom variant can override both 13 and 14.
+// TestVariantInjection asserts variant-driven fields can be injected. INTL vs CN
+// differ in field 13 (process exe) and field 14 (version tag, 5.12.5 vs 5.13.2).
 func TestVariantInjection(t *testing.T) {
 	now := fixedNow()
 	intl := Synthesize("shared-seed", IntlVariant(), now)
 	cn := Synthesize("shared-seed", CNVariant(), now)
-	// Default: only the process exe (13) differs; version (14) is shared.
-	if diff := diffFields(intl, cn); len(diff) != 1 || !diff["13"] {
-		t.Fatalf("default variants should differ only in field 13; diff=%v", keysOf(diff))
+	if diff := diffFields(intl, cn); len(diff) != 2 || !diff["13"] || !diff["14"] {
+		t.Fatalf("default variants should differ in fields 13 and 14; diff=%v", keysOf(diff))
 	}
 
 	// A custom variant proves both process exe and version are injectable.

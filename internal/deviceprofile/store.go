@@ -16,6 +16,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -56,7 +57,10 @@ func (s *Store) Profile(channel, uid string, v Variant, now time.Time) (Profile,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	f := s.loadLocked(channel)
+	f, err := s.loadLocked(channel)
+	if err != nil {
+		return nil, err
+	}
 	e := f.Accounts[uid]
 	if e != nil && len(e.Profile) > 0 {
 		if err := Validate(e.Profile); err == nil {
@@ -85,26 +89,36 @@ func (s *Store) Profile(channel, uid string, v Variant, now time.Time) (Profile,
 	return prof, nil
 }
 
-// loadLocked 读取渠道文件；文件缺失/损坏一律按空表处理（不拖垮调用方）。
+// loadLocked 读取渠道文件：
+//   - 文件不存在 ⇒ 空表（正常）；
+//   - 读错误（权限/IO）⇒ 返回 err，**不覆写**（避免瞬态故障把已有账号表写成只剩一个号）；
+//   - JSON 损坏 ⇒ 把原文件隔离为 .corrupt-<ts> 保留现场，再按空表处理（§7.1 只增，
+//     绝不就地用半截表覆写掉别的账号）。
+//
 // 调用方必须持锁。
-func (s *Store) loadLocked(channel string) *storeFile {
+func (s *Store) loadLocked(channel string) (*storeFile, error) {
 	empty := func() *storeFile { return &storeFile{Accounts: map[string]*entry{}} }
 	raw, err := os.ReadFile(s.path(channel))
 	if err != nil {
-		if !os.IsNotExist(err) {
-			log.Printf("deviceprofile: read %s failed: %v", s.path(channel), err)
+		if os.IsNotExist(err) {
+			return empty(), nil
 		}
-		return empty()
+		return nil, err
 	}
 	var f storeFile
 	if err := json.Unmarshal(raw, &f); err != nil {
-		log.Printf("deviceprofile: corrupt %s, treating as empty: %v", s.path(channel), err)
-		return empty()
+		backup := s.path(channel) + ".corrupt-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		if rerr := os.Rename(s.path(channel), backup); rerr == nil {
+			log.Printf("deviceprofile: quarantined corrupt %s -> %s: %v", s.path(channel), backup, err)
+		} else {
+			log.Printf("deviceprofile: corrupt %s (quarantine failed: %v): %v", s.path(channel), rerr, err)
+		}
+		return empty(), nil
 	}
 	if f.Accounts == nil {
 		f.Accounts = map[string]*entry{}
 	}
-	return &f
+	return &f, nil
 }
 
 // saveLocked 原子写渠道文件（tmp + rename）。调用方必须持锁。

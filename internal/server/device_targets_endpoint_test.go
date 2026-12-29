@@ -125,7 +125,7 @@ func TestDeviceTargetsDefaultBothChannels(t *testing.T) {
 	m := byUID(resp)
 
 	u1 := m["u1"]
-	if u1.Channel != "workbuddy" || u1.Variant != "domestic" || u1.ChannelID != 109144 || u1.Product != "WorkBuddy" {
+	if u1.Channel != "workbuddy" || u1.Variant != "domestic" || u1.ChannelID != 109144 || u1.Product != "WorkBuddy" || u1.Version != "5.13.2" {
 		t.Fatalf("u1 variant wrong: %+v", u1)
 	}
 	if u1.Nickname != "n1" || u1.TMFURL == "" {
@@ -134,16 +134,19 @@ func TestDeviceTargetsDefaultBothChannels(t *testing.T) {
 	if u1.TokenExpiresAt != 0 {
 		t.Fatalf("u1 token_expires_at = %d, want 0 (no token)", u1.TokenExpiresAt)
 	}
-	if u1.SessionDead {
-		t.Fatalf("u1 unexpectedly session_dead")
+	if u1.SessionDead || u1.SessionDeadReason != "" {
+		t.Fatalf("u1 should not be session_dead: %+v", u1)
 	}
 	if u1.Profile["1"][:3] != "PC-" || u1.Profile["23"] == "" {
 		t.Fatalf("u1 profile malformed: %+v", u1.Profile)
 	}
 
 	u2 := m["u2"]
-	if u2.Channel != "workbuddyai" || u2.Variant != "overseas" || u2.ChannelID != 400111 || u2.Product != "WorkBuddy AI" {
+	if u2.Channel != "workbuddyai" || u2.Variant != "overseas" || u2.ChannelID != 400111 || u2.Product != "WorkBuddy AI" || u2.Version != "5.12.5" {
 		t.Fatalf("u2 variant wrong: %+v", u2)
+	}
+	if len(u2.Profile) == 0 || u2.Profile["1"][:3] != "PC-" {
+		t.Fatalf("u2 profile malformed: %+v", u2.Profile)
 	}
 	if u2.TMFURL != "https://www.turingfraud.net" {
 		t.Fatalf("u2 tmf_url = %q", u2.TMFURL)
@@ -210,5 +213,30 @@ func TestDeviceTargetsExcludesDisabled(t *testing.T) {
 	_, resp := getTargets(t, h, "", true)
 	if len(resp.Targets) != 1 || resp.Targets[0].UID != "u2" {
 		t.Fatalf("disabled u1 should be excluded; got %+v", resp.Targets)
+	}
+}
+
+// TestDeviceTargetsExpiredTokenIsZero 过期 token 的 token_expires_at 必须为 0。
+func TestDeviceTargetsExpiredTokenIsZero(t *testing.T) {
+	dir := t.TempDir()
+	profDir := filepath.Join(dir, "profiles")
+	acc := mkAcct(t, dir, "workbuddyai", "u9", "n9", "workbuddyai-u9.json", map[string]string{
+		"device_token":            "v3:old",
+		"device_token_expires_at": strconv.FormatInt(time.Now().Add(-time.Minute).Unix(), 10),
+	})
+	p := pool.New(filepath.Join(dir, "state.json"))
+	p.Add(acc)
+	h := NewHandler(Config{
+		Runtimes:          map[provider.Kind]*Runtime{provider.WorkBuddyAI: {Kind: provider.WorkBuddyAI, Pool: p}},
+		APIKey:            "k",
+		DeviceProfilesDir: profDir,
+		HardCooldown:      time.Hour, SoftCooldown: time.Minute, ErrThreshold: 1, ErrCooldown: time.Minute,
+	})
+	_, resp := getTargets(t, h, "", true)
+	if len(resp.Targets) != 1 {
+		t.Fatalf("expected 1 target, got %d", len(resp.Targets))
+	}
+	if resp.Targets[0].TokenExpiresAt != 0 {
+		t.Fatalf("expired token should expose token_expires_at 0, got %d", resp.Targets[0].TokenExpiresAt)
 	}
 }

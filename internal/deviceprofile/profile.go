@@ -84,7 +84,7 @@ func CNVariant() Variant {
 		Variant:    "domestic",
 		ChannelID:  109144,
 		Product:    "WorkBuddy",
-		Version:    "5.12.5", // shares the desktop build with the intl region
+		Version:    "5.13.2", // spec S2: CN 5.13.x（编译期快照，未实证）
 		TMFURL:     "https://www.turingfraud.net",
 		ProcessExe: "file_WorkBuddy-app.exe", // UNVERIFIED: best-effort
 		Verified:   false,
