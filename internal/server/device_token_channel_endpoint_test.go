@@ -69,6 +69,9 @@ func TestDeviceTokenInvalidChannel(t *testing.T) {
 	if rec := putChannelToken(t, h, `{"channel":"bogus","uid":"u1","token":"v3:abc"}`, true); rec.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d, want 400", rec.Code)
 	}
+	if got := h.getRuntime(provider.WorkBuddy).Pool.AuthByUID("u1").ExtraSnapshot("device_token")["device_token"]; got != "" {
+		t.Fatalf("invalid channel persisted a token: %q", got)
+	}
 }
 
 // TestDeviceTokenUIDNotInChannel uid 存在但不属于该渠道 / 不存在 ⇒ 400。
@@ -81,6 +84,9 @@ func TestDeviceTokenUIDNotInChannel(t *testing.T) {
 	if rec := putChannelToken(t, h, `{"channel":"workbuddy","uid":"nope","token":"v3:abc"}`, true); rec.Code != http.StatusBadRequest {
 		t.Fatalf("unknown uid status=%d, want 400", rec.Code)
 	}
+	if got := h.getRuntime(provider.WorkBuddy).Pool.AuthByUID("u1").ExtraSnapshot("device_token")["device_token"]; got != "" {
+		t.Fatalf("cross-channel reject persisted a token: %q", got)
+	}
 }
 
 // TestDeviceTokenFormValidation D3：空格/换行/超长/空被拒；非 v3: 前缀照收。
@@ -89,6 +95,9 @@ func TestDeviceTokenFormValidation(t *testing.T) {
 	bad := []struct{ name, body string }{
 		{"space", `{"channel":"workbuddy","uid":"u1","token":"v3:ab c"}`},
 		{"newline", "{\"channel\":\"workbuddy\",\"uid\":\"u1\",\"token\":\"v3:ab\\nc\"}"},
+		{"tab", "{\"channel\":\"workbuddy\",\"uid\":\"u1\",\"token\":\"v3:ab\\tc\"}"},
+		{"del", "{\"channel\":\"workbuddy\",\"uid\":\"u1\",\"token\":\"v3:ab\u007fc\"}"},
+		{"nonascii", `{"channel":"workbuddy","uid":"u1","token":"v3:abé"}`},
 		{"empty", `{"channel":"workbuddy","uid":"u1","token":""}`},
 	}
 	for _, c := range bad {
@@ -101,11 +110,15 @@ func TestDeviceTokenFormValidation(t *testing.T) {
 	if rec := putChannelToken(t, h, `{"channel":"workbuddy","uid":"u1","token":"`+long+`"}`, true); rec.Code != http.StatusBadRequest {
 		t.Fatalf("too long status=%d, want 400", rec.Code)
 	}
+	// 恰好 131072 字节应接受（上限含）。
+	exact := strings.Repeat("a", 131072)
+	if rec := putChannelToken(t, h, `{"channel":"workbuddy","uid":"u1","token":"`+exact+`"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("exactly-max status=%d, want 200", rec.Code)
+	}
 	// 非 v3: 前缀仍可入（字符+长度决定收放）
 	if rec := putChannelToken(t, h, `{"channel":"workbuddy","uid":"u1","token":"plain-token-123"}`, true); rec.Code != http.StatusOK {
 		t.Fatalf("non-v3 status=%d, want 200", rec.Code)
 	}
-	// 非法请求不得落盘：此前 u1 无 token，被拒后仍无 token（除最后一次合法写入前）。
 }
 
 // TestDeviceTokenRejectDoesNotPersist 被拒请求不落盘（用干净账号断言）。
@@ -155,6 +168,10 @@ func TestLegacyDeviceTokenEndpointUnchanged(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("legacy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// 旧端点应写入 Intl 账号（u2）。
+	if got := h.getRuntime(provider.WorkBuddyAI).Pool.AuthByUID("u2").ExtraSnapshot("device_token")["device_token"]; got != "legacy tok" {
+		t.Fatalf("legacy endpoint did not write Intl account: %q", got)
 	}
 	// 旧端点只动 Intl：workbuddy u1 不应被写入。
 	if got := h.getRuntime(provider.WorkBuddy).Pool.AuthByUID("u1").ExtraSnapshot("device_token")["device_token"]; got != "" {
