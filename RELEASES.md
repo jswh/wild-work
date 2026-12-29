@@ -4560,3 +4560,28 @@ ledger/stats 文件，而 `App.Close()` 原先不等它收尾 —— Windows 上
 - `go build ./...`、`go vet ./...`、`go test ./...` 全通过；`node scripts/ui-static-check.mjs` 通过。
 - 回归：`internal/server/handler_models_audio_test.go` 5 例。
 - **上游请求纪律（§0.1）**：本轮未新增任何真实上游请求。
+
+---
+
+# wild-work v2.16.0
+
+## workbuddy 设备指纹 + Windows 签名客户端（R186）
+
+- **设备指纹能力**：ww 为每个 workbuddy（CN）/ workbuddyai（Intl）账号惰性生成并管理一套稳定的设备画像（seed→23 字段，字段 18 补 47 宽，紧凑排序 JSON），存 `data/device-profiles-<channel>.json`（uid 键、原子写）；仅交接时刷新易变字段 16。
+- **两个管理端点**（均 `Bearer api_key`）：`GET /api/device/targets`（可签账号 + 变体常量 + 只读 token 到期 / `session_dead`）、`PUT /api/device/token`（`channel/uid/token/ttl_seconds`，D3 单行可见 ASCII + ≤128KiB，写 `auth.Extra` 原子落盘热生效，ttl 默认 600 / 上限 3600）。
+- **CN 渠道注入 device token**：`internal/upstream` 的 CN 对话补 `X-Device-Token`，并加「缺/过期 token → `ErrChannelUnavailable`」降级门（走备胎、不罚号）；`12153` 仍判 `SessionDead`（面板「需重登」）。
+- **Windows GUI 签名客户端**（`device-client/`，Python + tkinter + 可选 pystray）：拉账号与画像，用本机**官方 TuringShield SDK + Frida** 把 SDK 自采集的画像缓冲替换为 ww 下发画像，签出真 `v3:` token 并回推；调度单线程 60s、仅需签时签、串行、失败退避；假 Signer 可离线演示。
+- 旧端点 `PUT /settings/device-token[/accounts/{uid}]` 原样保留（仍只作用 Intl）。
+
+## 前提与已知限制（如实标注）
+
+- **公网 HTTP 明文（前提已成立）**：本功能假设 ww 已公网 HTTP 暴露（与既有 generate.cjs push 同面）；客户端从公网连时 api_key（长期凭据）与 token **明文传输**，风险与既有人工 token 面等价。**加固（反代 TLS）属 Out of Scope**，需另行实施。
+- **CN 画像 schema 未实证**：manager 只有 Intl 样本，CN 进程名/版本为 best-effort，靠 owner 真机验收纠偏；变体 product/version 为编译期快照（官方升级需改常量）。
+- **真 token 无法自动化测**：CI 只覆盖假 Signer 的调度/推送/状态机；真 `v3:` token 仅 owner 真机（CN+Intl 各至少一次）。
+- 客户端不运行 ⇒ token 过期后该号走降级链（`ErrChannelUnavailable`→备胎），不 502、不罚号。
+
+## 回滚影响
+
+- 回滚到旧版本 ww：旧版本忽略 `data/device-profiles-*.json` 与新端点；旧 `/settings/device-token*` 端点仍可用（Intl 手工 token 路径不受影响）。
+- 客户端可独立停用：停用后账号 token 到期即走降级链，不影响网关其它渠道；GUI 不回推不改变任何账号身份（仅 token 过期）。
+- 新端点与 CN 注入均为**增量**：不改变既有路由/惩罚/积分逻辑；回滚不触碰历史 ledger/state。

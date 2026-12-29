@@ -46,7 +46,7 @@
 
 ---
 
-## 1. 决议项索引（R1–R185）
+## 1. 决议项索引（R1–R186）
 
 **全文（含证据链、反例、已知限制）见 [`docs/决议项.md`](docs/决议项.md)** —— 改动相关代码前必读对应条目。
 
@@ -218,6 +218,7 @@
 | R183 | **codearts 思考档位端到端生效：出站 mapEffort 归一转发 + 模型面宣告 `[low,high,max]` + pi 插件跨档映射（medium→high / off→哨兵串），推翻 10-17「实测无效」**（2026-12-05，owner 实测 + 胖虎探针 msg 17509295）：三处独立断点（body.go 删字段 / 模型面不宣告 / 插件不生成 map）；映射后未知值永不达上游；`reasoning` 对象仍剥（已折叠为 reasoning_effort）；档位渠道级声明、样本 glm-5.3-flash、未逐模型；过渡态任意顺序部署无害；验收=部署后 low×3 vs max×3 中位数 + developer medium→high（≤7 请求）。详见 [`docs/决议项.md`](docs/决议项.md) R183 |
 | R184 | **新增 OpenAI Whisper 兼容语音转写端点 `POST /v1/audio/transcriptions`（WorkBuddy ASR 后端，PR #248 + 补修账号惩罚/multipart 头注入）**（2026-12-15，上游原文编号 R181，本地合并时顺延避撞）：新增可选能力接口 `provider.AudioTranscriber`（与 `ImageGenerator` 同构）；`internal/upstream/asr.go` 走 `{billingBase}/agenttool/v1/asr`（multipart 字段 `audio`、Bearer + 账号头族、**不发会话头**）；`internal/server/handler_audio.go` 收 Whisper 兼容 `file`/`audio`，`model` 前缀路由（省略默认 `workbuddy/workbuddy-asr`），未实现渠道回 400 `invalid_model`；合并后补修：① `penalizeAudio`（`ErrSessionDead`→标记、`ErrSoftRate`→模型级冷却、`ErrHardCredit`→硬冷却、请求级不罚号、传输层不罚号不换号）；② `escapeQuotedParam`/`sanitizeHeaderValue` 防 multipart part 头注入；`language`/`prompt` 忽略为已知限制。详见 [`docs/决议项.md`](docs/决议项.md) R184 |
 | R185 | **语音转写模型补进 /v1/models 清单：实现 `provider.AudioTranscriber` 的渠道（当前仅 workbuddy）追加 `workbuddy/workbuddy-asr` 条目，带 `capabilities:["audio_transcription"]`**（2026-12-17，上游原文编号 R182，本地合并时顺延避撞）：`modelList()` 末尾 `audioModelEntries()`，条件=渠道有账号且实现了接口（与其它模型同口径）；不受目录缓存/模型过滤影响；`buildModelEntry` 构造、不写未声明能力（R49）。回归 `handler_models_audio_test.go` 5 例。详见 R185 |
+| R186 | **workbuddy 设备指纹（每账号 seed→画像）+ Windows GUI 签名客户端**（2026-12-29，owner 直派 task#33）：ww 惰性生成/管理稳定画像（`data/device-profiles-<channel>.json`，uid 键、原子写、仅交接刷新字段 16）、CN 补 `X-Device-Token` 注入与「缺/过期 token→`ErrChannelUnavailable`」降级门；新增 `GET /api/device/targets`（`Bearer api_key`，惰性生成 + 变体常量 + 只读 token 到期/session_dead）与 `PUT /api/device/token`（D3 单行可见 ASCII+≤128KiB→写 `auth.Extra` 热生效，ttl 默认 600/上限 3600）；配套 Python/tkinter 客户端用官方 TuringShield SDK + Frida 替换 SDK 自采集画像缓冲签真 `v3:` token 并回推（假 Signer 可离线）。**证据分层**：CN 画像未实证、公网 HTTP 明文前提已成立、Intl SDK 已确认安装、真 token 仅真机验收。详见 R186 |
 
 > ⚠️ **R71 附带的实测纪律**（也是 §0.1 的来源）：上游校验的是**头族齐全**而非单点
 > （只补 `X-Conversation-ID` 仍被拒）；且 `X-Conversation-ID` 的**取值形态不被校验**
@@ -541,7 +542,7 @@ bash scripts/probe-dump.sh summarize                # 汇总各渠道 usage 字�
 | [README.md](README.md) | 用户文档 |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | 开发者文档（面向 AI Agent） |
 | [AGENTS.md](AGENTS.md) | **本文件**：纪律 + 决议索引 + 关键不变量 + 构建发版 |
-| [docs/决议项.md](docs/决议项.md) | **R1–R185 决议全文**（证据链、反例、已知限制） |
+| [docs/决议项.md](docs/决议项.md) | **R1–R186 决议全文**（证据链、反例、已知限制） |
 | [docs/渠道接入备忘.md](docs/渠道接入备忘.md) | 各渠道协议要点、凭据模型、已知限制与踩坑 |
 | [docs/接口参考.md](docs/接口参考.md) | 面板区块规划 + 管理 API 全量清单 |
 | [docs/模型降级链定义.md](docs/模型降级链定义.md) | **模型降级链的唯一权威定义**：三维归因、错误类型全量归属、两条触发路径、三条硬规则、已知限制（R94） |
