@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"wild-work/internal/auth"
+	"wild-work/internal/devtoken"
 	"wild-work/internal/idle"
 	"wild-work/internal/provider"
 	"wild-work/internal/sanitize"
@@ -32,6 +33,20 @@ type Client struct {
 	// 「上游中途卡死」）。<=0 表示禁用（测试用）。
 	IdleTimeout time.Duration
 	Base        string // 默认 https://www.workbuddy.ai
+
+	// DevToken 渠道级设备令牌（一条真机 token 全渠道共用，owner 12-30 令）。
+	// chat 门禁与注入都从这里取；由 server 推送端点写入（可落盘）。
+	// nil = 未接线（视为无 token，门禁拒发走降级链）。
+	DevToken *devtoken.Store
+}
+
+// channelDeviceToken 取当前可用的渠道级设备令牌；未接线或无可用 ⇒ ""。
+func (c *Client) channelDeviceToken() string {
+	if c.DevToken == nil {
+		return ""
+	}
+	tok, _ := c.DevToken.Valid()
+	return tok
 }
 
 // New 生产默认。配置连接池减少 TLS 握手。
@@ -115,14 +130,6 @@ func chatHeaders(req *http.Request, a *auth.Auth, conv, turn string) error {
 	}
 	req.Header.Set("X-Domain", wbaiDomain)
 	injectAttributionWBAI(req)
-	// X-Device-Token：腾讯图灵盾设备风控令牌（owner 12-28 批准加入，task #wild-work:#31）。
-	// token 由 owner 侧真实客户端按账号生成并推送，存在 a.Extra["device_token"]。
-	// 缺失检查已在 chatStreamOnce 前置，这里直接注入。
-	// 读取走 deviceTokenOf（锁内快照）：PUT /settings/device-token 端点会并发改同一张 map，
-	// 裸读会触发 "concurrent map read and map write" fatal error（不可 recover，进程直接死）。
-	if v := deviceTokenOf(a); v != "" {
-		req.Header.Set("X-Device-Token", v)
-	}
 	// 会话头族按三层语义分层（见同目录 convheaders.go）：
 	//	X-Conversation-ID         会话级（带连字符 UUID，官方抓包形态）
 	//	X-Conversation-Request-ID 轮级（32 hex，工具回调/重试/换号复用）
@@ -317,7 +324,7 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 func (c *Client) chatStreamOnce(a *auth.Auth, prepared []byte, conv, turn string) (rc io.ReadCloser, status int, respBody []byte, err error) {
 	// 缺 device_token（或已过期）时不发请求，但返回渠道级可降级错误（走降级链换备胎，
 	// 而不是 502 透传），不罚号不冷却。
-	if v := deviceTokenOf(a); v == "" {
+	if v := c.channelDeviceToken(); v == "" {
 		return nil, 0, nil, &provider.Error{Kind: provider.ErrChannelUnavailable, Status: 0, Msg: "missing X-Device-Token in account Extra; refuse to send without device token"}
 	}
 	req, err := http.NewRequest(http.MethodPost, c.base()+EpChat, bytes.NewReader(prepared))
@@ -326,6 +333,12 @@ func (c *Client) chatStreamOnce(a *auth.Auth, prepared []byte, conv, turn string
 	}
 	if err := chatHeaders(req, a, conv, turn); err != nil {
 		return nil, 0, nil, err
+	}
+	// X-Device-Token：腾讯图灵盾设备风控令牌（owner 12-28 批准加入，task #wild-work:#31）。
+	// 渠道级唯一真源（DevToken，一条真机 token 全渠道共用）；缺失时门禁已拦截，
+	// 这里直接注入。
+	if v := c.channelDeviceToken(); v != "" {
+		req.Header.Set("X-Device-Token", v)
 	}
 	req, cancel := idle.WithCancel(req)
 	hc := c.HTTP

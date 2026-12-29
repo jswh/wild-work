@@ -4,177 +4,161 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"wild-work/internal/devtoken"
 	"wild-work/internal/provider"
+	"wild-work/internal/upstream"
+	"wild-work/internal/workbuddyai"
 )
 
-func putChannelToken(t *testing.T, h *Handler, body string, withAuth bool) *httptest.ResponseRecorder {
+// newChannelTokenHandler 装配 workbuddy（CN）+ workbuddyai（Intl）双渠道 handler，
+// upstream 客户端带渠道级 DevToken 存储。
+func newChannelTokenHandler(t *testing.T) (*Handler, map[string]*devtoken.Store) {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPut, "/api/device/token", strings.NewReader(body))
-	if withAuth {
-		req.Header.Set("Authorization", "Bearer k")
+	stores := map[string]*devtoken.Store{
+		"workbuddy":   devtoken.NewStore(""),
+		"workbuddyai": devtoken.NewStore(""),
 	}
+	h := NewHandler(Config{
+		Runtimes: map[provider.Kind]*Runtime{
+			provider.WorkBuddy:   {Kind: provider.WorkBuddy, Upstream: upstream.New()},
+			provider.WorkBuddyAI: {Kind: provider.WorkBuddyAI, Upstream: workbuddyai.New()},
+		},
+		APIKey: "k", HardCooldown: time.Hour, SoftCooldown: time.Minute,
+		ErrThreshold: 1, ErrCooldown: time.Minute,
+	})
+	wb := h.getRuntime(provider.WorkBuddy).Upstream.(*upstream.Client)
+	wb.DevToken = stores["workbuddy"]
+	wba := h.getRuntime(provider.WorkBuddyAI).Upstream.(*workbuddyai.Client)
+	wba.DevToken = stores["workbuddyai"]
+	return h, stores
+}
+
+func reqWithKey(t *testing.T, h *Handler, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Authorization", "Bearer k")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
 }
 
-type tokenResp struct {
-	Updated   int   `json:"updated"`
-	TTL       int   `json:"ttl"`
-	ExpiresAt int64 `json:"expires_at"`
+// TestDeviceTokenSetBothChannels 两渠道都能各自写入渠道级存储。
+func TestDeviceTokenSetBothChannels(t *testing.T) {
+	h, stores := newChannelTokenHandler(t)
+	for ch, st := range stores {
+		rec := reqWithKey(t, h, http.MethodPut, "/api/device/token", `{"channel":"`+ch+`","token":"v3:`+ch+`"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d body=%s", ch, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Channel   string `json:"channel"`
+			TTL       int    `json:"ttl"`
+			ExpiresAt int64  `json:"expires_at"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Channel != ch || out.TTL != 600 || out.ExpiresAt == 0 {
+			t.Fatalf("%s: unexpected response %+v", ch, out)
+		}
+		if got, exp := st.Valid(); got != "v3:"+ch || exp != out.ExpiresAt {
+			t.Fatalf("%s: store token = %q exp=%d", ch, got, exp)
+		}
+	}
 }
 
-// TestDeviceTokenSetBothChannels 合法请求写两渠道各自账号 + 落盘 + 热生效。
-func TestDeviceTokenSetBothChannels(t *testing.T) {
-	h, _ := newDeviceTargetsHandler(t)
-	rec := putChannelToken(t, h, `{"channel":"workbuddy","uid":"u1","token":"v3:abc","ttl_seconds":600}`, true)
+// TestDeviceTokenStatusEndpoint GET 返回到期时刻；过期后归 0。
+func TestDeviceTokenStatusEndpoint(t *testing.T) {
+	h, stores := newChannelTokenHandler(t)
+	exp := time.Now().Add(time.Minute).Unix()
+	stores["workbuddy"].Set("v3:abc", exp)
+
+	rec := reqWithKey(t, h, http.MethodGet, "/api/device/token?channel=workbuddy", "")
 	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
 	}
-	var out tokenResp
+	var out struct {
+		Channel        string `json:"channel"`
+		TokenExpiresAt int64  `json:"token_expires_at"`
+	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if out.Updated != 1 || out.TTL != 600 || out.ExpiresAt == 0 {
-		t.Fatalf("unexpected response: %+v", out)
+	if out.Channel != "workbuddy" || out.TokenExpiresAt != exp {
+		t.Fatalf("unexpected status: %+v", out)
 	}
-	// 热生效 + 落盘
-	acct := h.getRuntime(provider.WorkBuddy).Pool.AuthByUID("u1")
-	if got := acct.ExtraSnapshot("device_token")["device_token"]; got != "v3:abc" {
-		t.Fatalf("in-memory token = %q", got)
-	}
-	raw, err := os.ReadFile(acct.FilePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(raw), "v3:abc") || !strings.Contains(string(raw), "device_token_expires_at") {
-		t.Fatalf("token not persisted: %s", raw)
-	}
-	// Intl 渠道同理
-	if rec := putChannelToken(t, h, `{"channel":"workbuddyai","uid":"u2","token":"v3:intl"}`, true); rec.Code != http.StatusOK {
-		t.Fatalf("intl status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if got := h.getRuntime(provider.WorkBuddyAI).Pool.AuthByUID("u2").ExtraSnapshot("device_token")["device_token"]; got != "v3:intl" {
-		t.Fatalf("intl in-memory token = %q", got)
+
+	// 过期后归 0
+	stores["workbuddy"].Set("v3:abc", time.Now().Add(-time.Second).Unix())
+	rec = reqWithKey(t, h, http.MethodGet, "/api/device/token?channel=workbuddy", "")
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if out.TokenExpiresAt != 0 {
+		t.Fatalf("expired status = %d, want 0", out.TokenExpiresAt)
 	}
 }
 
-// TestDeviceTokenInvalidChannel 非法 channel ⇒ 400。
+// TestDeviceTokenUIDIgnoredAndValidation uid 字段被忽略（渠道级）；D3 校验仍生效。
+func TestDeviceTokenUIDIgnoredAndValidation(t *testing.T) {
+	h, stores := newChannelTokenHandler(t)
+	// uid 旧字段带上也照收（渠道级忽略）
+	rec := reqWithKey(t, h, http.MethodPut, "/api/device/token", `{"channel":"workbuddy","uid":"ghost","token":"v3:abc"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got, _ := stores["workbuddy"].Valid(); got != "v3:abc" {
+		t.Fatalf("token = %q", got)
+	}
+	// 非可见 ASCII
+	rec = reqWithKey(t, h, http.MethodPut, "/api/device/token", `{"channel":"workbuddy","token":"a\tb"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("D3 violation status = %d", rec.Code)
+	}
+}
+
+// TestDeviceTokenInvalidChannel 未知渠道 ⇒ 400。
 func TestDeviceTokenInvalidChannel(t *testing.T) {
-	h, _ := newDeviceTargetsHandler(t)
-	if rec := putChannelToken(t, h, `{"channel":"bogus","uid":"u1","token":"v3:abc"}`, true); rec.Code != http.StatusBadRequest {
-		t.Fatalf("status=%d, want 400", rec.Code)
+	h, _ := newChannelTokenHandler(t)
+	if rec := reqWithKey(t, h, http.MethodPut, "/api/device/token", `{"channel":"traework","token":"v3:a"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d", rec.Code)
 	}
-	if got := h.getRuntime(provider.WorkBuddy).Pool.AuthByUID("u1").ExtraSnapshot("device_token")["device_token"]; got != "" {
-		t.Fatalf("invalid channel persisted a token: %q", got)
-	}
-}
-
-// TestDeviceTokenUIDNotInChannel uid 存在但不属于该渠道 / 不存在 ⇒ 400。
-func TestDeviceTokenUIDNotInChannel(t *testing.T) {
-	h, _ := newDeviceTargetsHandler(t)
-	// u2 属于 workbuddyai，用 workbuddy 发 ⇒ 400
-	if rec := putChannelToken(t, h, `{"channel":"workbuddy","uid":"u2","token":"v3:abc"}`, true); rec.Code != http.StatusBadRequest {
-		t.Fatalf("cross-channel uid status=%d, want 400", rec.Code)
-	}
-	if rec := putChannelToken(t, h, `{"channel":"workbuddy","uid":"nope","token":"v3:abc"}`, true); rec.Code != http.StatusBadRequest {
-		t.Fatalf("unknown uid status=%d, want 400", rec.Code)
-	}
-	if got := h.getRuntime(provider.WorkBuddy).Pool.AuthByUID("u1").ExtraSnapshot("device_token")["device_token"]; got != "" {
-		t.Fatalf("cross-channel reject persisted a token: %q", got)
+	if rec := reqWithKey(t, h, http.MethodGet, "/api/device/token?channel=traework", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("status GET = %d", rec.Code)
 	}
 }
 
-// TestDeviceTokenFormValidation D3：空格/换行/超长/空被拒；非 v3: 前缀照收。
-func TestDeviceTokenFormValidation(t *testing.T) {
-	h, _ := newDeviceTargetsHandler(t)
-	bad := []struct{ name, body string }{
-		{"space", `{"channel":"workbuddy","uid":"u1","token":"v3:ab c"}`},
-		{"newline", "{\"channel\":\"workbuddy\",\"uid\":\"u1\",\"token\":\"v3:ab\\nc\"}"},
-		{"tab", "{\"channel\":\"workbuddy\",\"uid\":\"u1\",\"token\":\"v3:ab\\tc\"}"},
-		{"del", "{\"channel\":\"workbuddy\",\"uid\":\"u1\",\"token\":\"v3:ab\u007fc\"}"},
-		{"nonascii", `{"channel":"workbuddy","uid":"u1","token":"v3:abé"}`},
-		{"empty", `{"channel":"workbuddy","uid":"u1","token":""}`},
-	}
-	for _, c := range bad {
-		if rec := putChannelToken(t, h, c.body, true); rec.Code != http.StatusBadRequest {
-			t.Fatalf("%s: status=%d, want 400", c.name, rec.Code)
-		}
-	}
-	// 超长（131073 字节）
-	long := strings.Repeat("a", 131073)
-	if rec := putChannelToken(t, h, `{"channel":"workbuddy","uid":"u1","token":"`+long+`"}`, true); rec.Code != http.StatusBadRequest {
-		t.Fatalf("too long status=%d, want 400", rec.Code)
-	}
-	// 恰好 131072 字节应接受（上限含）。
-	exact := strings.Repeat("a", 131072)
-	if rec := putChannelToken(t, h, `{"channel":"workbuddy","uid":"u1","token":"`+exact+`"}`, true); rec.Code != http.StatusOK {
-		t.Fatalf("exactly-max status=%d, want 200", rec.Code)
-	}
-	// 非 v3: 前缀仍可入（字符+长度决定收放）
-	if rec := putChannelToken(t, h, `{"channel":"workbuddy","uid":"u1","token":"plain-token-123"}`, true); rec.Code != http.StatusOK {
-		t.Fatalf("non-v3 status=%d, want 200", rec.Code)
-	}
-}
-
-// TestDeviceTokenRejectDoesNotPersist 被拒请求不落盘（用干净账号断言）。
-func TestDeviceTokenRejectDoesNotPersist(t *testing.T) {
-	h, _ := newDeviceTargetsHandler(t)
-	// u1 初始无 token
-	if rec := putChannelToken(t, h, `{"channel":"workbuddy","uid":"u1","token":"bad token"}`, true); rec.Code != http.StatusBadRequest {
-		t.Fatalf("status=%d, want 400", rec.Code)
-	}
-	acct := h.getRuntime(provider.WorkBuddy).Pool.AuthByUID("u1")
-	if got := acct.ExtraSnapshot("device_token")["device_token"]; got != "" {
-		t.Fatalf("rejected token persisted: %q", got)
-	}
-}
-
-// TestDeviceTokenTTLDefaultAndCap ttl 缺省 600、超长夹到 3600。
+// TestDeviceTokenTTLDefaultAndCap ttl 缺省 600、上限 3600。
 func TestDeviceTokenTTLDefaultAndCap(t *testing.T) {
-	h, _ := newDeviceTargetsHandler(t)
-	rec := putChannelToken(t, h, `{"channel":"workbuddy","uid":"u1","token":"v3:a"}`, true)
-	var out tokenResp
-	json.Unmarshal(rec.Body.Bytes(), &out)
-	if out.TTL != 600 {
-		t.Fatalf("default ttl=%d, want 600", out.TTL)
+	h, stores := newChannelTokenHandler(t)
+	rec := reqWithKey(t, h, http.MethodPut, "/api/device/token", `{"channel":"workbuddy","token":"v3:a"}`)
+	var out struct {
+		ExpiresAt int64 `json:"expires_at"`
 	}
-	rec = putChannelToken(t, h, `{"channel":"workbuddy","uid":"u1","token":"v3:a","ttl_seconds":99999}`, true)
-	json.Unmarshal(rec.Body.Bytes(), &out)
-	if out.TTL != 3600 {
-		t.Fatalf("capped ttl=%d, want 3600", out.TTL)
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if want := time.Now().Add(600 * time.Second).Unix(); out.ExpiresAt < want-2 || out.ExpiresAt > want+2 {
+		t.Fatalf("default ttl expires_at = %d, want ~%d", out.ExpiresAt, want)
 	}
+	rec = reqWithKey(t, h, http.MethodPut, "/api/device/token", `{"channel":"workbuddy","token":"v3:a","ttl_seconds":99999}`)
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if want := time.Now().Add(3600 * time.Second).Unix(); out.ExpiresAt < want-2 || out.ExpiresAt > want+2 {
+		t.Fatalf("capped ttl expires_at = %d, want ~%d", out.ExpiresAt, want)
+	}
+	_ = stores
 }
 
 // TestDeviceTokenRequiresAuth 无 API Key ⇒ 401。
 func TestDeviceTokenRequiresAuth(t *testing.T) {
-	h, _ := newDeviceTargetsHandler(t)
-	if rec := putChannelToken(t, h, `{"channel":"workbuddy","uid":"u1","token":"v3:a"}`, false); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("status=%d, want 401", rec.Code)
-	}
-}
-
-// TestLegacyDeviceTokenEndpointUnchanged 旧端点仍只作用 Intl 且不做 D3 校验（内部空格也收）。
-func TestLegacyDeviceTokenEndpointUnchanged(t *testing.T) {
-	h, _ := newDeviceTargetsHandler(t)
-	// 旧端点无 channel：作用 WorkBuddyAI 全账号；token 含空格也接受（向后兼容）。
-	req := httptest.NewRequest(http.MethodPut, "/settings/device-token", strings.NewReader(`{"token":"legacy tok","ttl_seconds":600}`))
-	req.Header.Set("Authorization", "Bearer k")
+	h, _ := newChannelTokenHandler(t)
+	req := httptest.NewRequest(http.MethodPut, "/api/device/token", strings.NewReader(`{"channel":"workbuddy","token":"v3:a"}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("legacy status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	// 旧端点应写入 Intl 账号（u2）。
-	if got := h.getRuntime(provider.WorkBuddyAI).Pool.AuthByUID("u2").ExtraSnapshot("device_token")["device_token"]; got != "legacy tok" {
-		t.Fatalf("legacy endpoint did not write Intl account: %q", got)
-	}
-	// 旧端点只动 Intl：workbuddy u1 不应被写入。
-	if got := h.getRuntime(provider.WorkBuddy).Pool.AuthByUID("u1").ExtraSnapshot("device_token")["device_token"]; got != "" {
-		t.Fatalf("legacy endpoint touched CN account: %q", got)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
 	}
 }

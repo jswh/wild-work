@@ -54,7 +54,7 @@ func TestChatHasNoInventedIdentityHeaders(t *testing.T) {
 // 不得携带会话头族（与 R116 的爆炸半径断言同源）。
 func TestSessionFamilyHeadersNotOnRefresh(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodPost, "https://chat.example/x", nil)
-	RefreshHeaders(req, &auth.Auth{Kind: "workbuddy", RefreshToken: "rt", UID: "u1"})
+	RefreshHeaders(req, &auth.Auth{Kind: "workbuddy", RefreshToken: "rt", UID: "u1"}, "")
 	if req.Header.Get("X-Conversation-ID") != "" {
 		t.Fatalf("refresh 不得携带会话头族")
 	}

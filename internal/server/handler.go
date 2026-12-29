@@ -18,11 +18,11 @@ import (
 
 	"wild-work/internal/auth"
 	"wild-work/internal/config"
-	"wild-work/internal/deviceprofile"
 	"wild-work/internal/ledger"
 	"wild-work/internal/loopguard"
 	"wild-work/internal/pool"
 	"wild-work/internal/provider"
+	"wild-work/internal/devtoken"
 	"wild-work/internal/upstream"
 	"wild-work/internal/workbuddyai"
 	// 别名 statsEngine：与运行统计引擎包名一致（本包无同名局部变量，别名仅为与 app 包对齐可读）
@@ -129,9 +129,6 @@ type Config struct {
 	// 这是初始值；面板保存后经 SetRepairToolPairing 热更新（不必重启）。
 	RepairToolPairing bool
 
-	// DeviceProfilesDir 是设备指纹存储目录（data/device-profiles-<channel>.json）。
-	// 空 = "data"（与便携形态默认工作目录一致）。
-	DeviceProfilesDir string
 }
 
 // stickyEntry 粘性路由记录：记录上次路由账号及连续使用次数。
@@ -150,9 +147,6 @@ type Handler struct {
 
 	ledger *ledger.Ledger     // 记账器（cfg.Ledger 透传，nil = 不记账）
 	stats  *statsEngine.Stats // 运行统计引擎（cfg.Stats 透传，nil = 不插桩）
-
-	// deviceProfiles 是每账号指纹存储（独立于 auth 文件，见 D7/D12）。
-	deviceProfiles *deviceprofile.Store
 
 	apiMu    sync.RWMutex // 保护 cfg.APIKey（面板可运行时修改）
 	stickyMu sync.RWMutex
@@ -297,11 +291,6 @@ func NewHandler(cfg Config) *Handler {
 		cfg.StickyMaxRequests = config.DefaultStickyMaxRequests
 	}
 	h := &Handler{cfg: cfg, mux: http.NewServeMux(), sticky: make(map[string]*stickyEntry), ledger: cfg.Ledger, stats: cfg.Stats, fallbacks: cfg.ModelFallbacks, efforts: cfg.ReasoningEfforts, repairPairing: cfg.RepairToolPairing}
-	profilesDir := cfg.DeviceProfilesDir
-	if profilesDir == "" {
-		profilesDir = "data"
-	}
-	h.deviceProfiles = deviceprofile.NewStore(profilesDir)
 	h.aliases = config.AliasIndex(cfg.ModelFallbacks) // 别名索引与规则同源派生（R129）
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("POST /v1/images/generations", h.withAuth(h.imagesGenerations))
@@ -311,7 +300,7 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("PUT /settings/device-token", h.withAuth(h.setDeviceToken))
 	h.mux.HandleFunc("PUT /settings/device-token/accounts/{uid}", h.withAuth(h.setDeviceTokenForAccount))
-	h.mux.HandleFunc("GET /api/device/targets", h.withAuth(h.deviceTargets))
+	h.mux.HandleFunc("GET /api/device/token", h.withAuth(h.deviceTokenStatus))
 	h.mux.HandleFunc("PUT /api/device/token", h.withAuth(h.deviceToken))
 	h.mux.HandleFunc("GET /healthz", h.healthz)
 	if cfg.WebUI != nil {
@@ -514,6 +503,9 @@ func (h *Handler) setDeviceTokenForAccount(w http.ResponseWriter, r *http.Reques
 	h.setDeviceTokenForAccounts(w, r, r.PathValue("uid"))
 }
 
+// setDeviceTokenForAccounts 旧全局/单账号端点的统一实现。渠道级改造（owner 12-30 令）
+// 后不再逐账号写 Extra：无论 uid 是否指定，token 都写 workbuddyai 渠道级 DevToken 存储
+// （一条真机 token 全渠道共用），旧调用方（hub 同步工具等）契约不变。
 func (h *Handler) setDeviceTokenForAccounts(w http.ResponseWriter, r *http.Request, uid string) {
 	var body struct {
 		Token      string `json:"token"`
@@ -528,81 +520,41 @@ func (h *Handler) setDeviceTokenForAccounts(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "token required", http.StatusBadRequest)
 		return
 	}
+	rt := h.getRuntime(provider.WorkBuddyAI)
+	if rt == nil {
+		http.Error(w, "workbuddyai runtime not available", http.StatusServiceUnavailable)
+		return
+	}
+	st := channelDevStore(rt)
+	if st == nil {
+		http.Error(w, "workbuddyai upstream has no device token store wired", http.StatusServiceUnavailable)
+		return
+	}
 	ttl := body.TTLSeconds
 	if ttl <= 0 {
 		ttl = 600
 	}
-
-	rt := h.getRuntime(provider.WorkBuddyAI)
-	if rt == nil || rt.Pool == nil {
-		http.Error(w, "workbuddyai runtime not available", http.StatusServiceUnavailable)
-		return
-	}
-
-	// 确定目标账号
-	targets := []string{}
-	if uid != "" {
-		targets = append(targets, uid)
-	} else {
-		for _, st := range rt.Pool.List() {
-			targets = append(targets, st.UID)
-		}
-	}
-
-	// ttl 上限 1 小时：设备令牌本就分钟级有效期，超长说明调用方口径错了，
-	// 放任会把「快过期的 token」当成长效 token 用。
 	if ttl > 3600 {
-		ttl = 3600
+		ttl = 3600 // 设备令牌本就分钟级有效期，超长说明调用方口径错了
 	}
 	expiresAt := time.Now().Add(time.Duration(ttl) * time.Second).Unix()
-	updated := 0
-	for _, u := range targets {
-		acct := rt.Pool.AuthByUID(u)
-		if acct == nil {
-			continue
-		}
-		// 一次持锁写两个键并原子落盘（12-28 审出）：
-		//  ① 裸写 map 与请求路径裸读并发 ⇒ Go 的 "concurrent map read and map write"
-		//     fatal error（不可 recover ⇒ 整个进程死）；
-		//  ② ttl 必须真用起来：token 有效期只有 5–10 分钟，过期值照发，
-		//     上游可能按「无有效设备证明」处置（风险：账号 refresh token 被吊销）。
-		if err := acct.SetExtrasAndSave(map[string]string{
-			workbuddyai.ExtraDeviceToken:          token,
-			workbuddyai.ExtraDeviceTokenExpiresAt: strconv.FormatInt(expiresAt, 10),
-		}); err != nil {
-			log.Printf("device_token save failed uid=%s err=%v", u, err)
-			http.Error(w, "save failed: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		updated++
-		log.Printf("device_token set uid=%s ttl=%d expires_at=%d", u, ttl, expiresAt)
+	if err := st.Set(token, expiresAt); err != nil {
+		log.Printf("device_token save failed err=%v", err)
+		http.Error(w, "save failed: "+err.Error(), http.StatusInternalServerError)
+		return
 	}
+	log.Printf("device_token set platform=workbuddyai ttl=%d expires_at=%d", ttl, expiresAt)
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
-		"updated":    updated,
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"channel":    "workbuddyai",
+		"updated":    "channel",
 		"ttl":        ttl,
 		"expires_at": expiresAt,
 	})
 }
 
-// deviceTarget 是 GET /api/device/targets 的单条目标（§7.3）。
-type deviceTarget struct {
-	Channel           string                `json:"channel"`
-	UID               string                `json:"uid"`
-	Nickname          string                `json:"nickname"`
-	Variant           string                `json:"variant"`
-	ChannelID         int                   `json:"channel_id"`
-	Product           string                `json:"product"`
-	Version           string                `json:"version"`
-	TMFURL            string                `json:"tmf_url"`
-	Profile           deviceprofile.Profile `json:"profile"`
-	TokenExpiresAt    int64                 `json:"token_expires_at"`
-	SessionDead       bool                  `json:"session_dead"`
-	SessionDeadReason string                `json:"session_dead_reason"`
-}
-
-// deviceChannelKind 把 targets 的 channel 查询参映射到渠道 kind（只允许这两个内建渠道）。
+// deviceChannelKind 把 device 端点的 channel 查询参映射到渠道 kind（只允许这两个内建渠道）。
 func deviceChannelKind(s string) (provider.Kind, bool) {
 	switch s {
 	case provider.WorkBuddy.String():
@@ -613,79 +565,19 @@ func deviceChannelKind(s string) (provider.Kind, bool) {
 	return "", false
 }
 
-// deviceTokenExpiresAt 读取账号当前设备令牌到期时刻（Unix 秒）；无 token 或已过期返回 0
-// （§7.3：「缺省 = 无 token 或过期」）。只读，不改任何账号状态。
-func deviceTokenExpiresAt(a *auth.Auth, now time.Time) int64 {
-	snap := a.ExtraSnapshot("device_token", "device_token_expires_at")
-	if snap["device_token"] == "" {
-		return 0
+// channelDevStore 取该渠道 upstream 客户端上的渠道级设备令牌存储。
+// 客户端未接线（类型不符/DevToken nil）⇒ nil。
+func channelDevStore(rt *Runtime) *devtoken.Store {
+	if rt == nil {
+		return nil
 	}
-	raw := snap["device_token_expires_at"]
-	if raw == "" {
-		return 0
+	switch c := rt.Upstream.(type) {
+	case *upstream.Client:
+		return c.DevToken
+	case *workbuddyai.Client:
+		return c.DevToken
 	}
-	exp, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || exp <= 0 || now.Unix() >= exp {
-		return 0
-	}
-	return exp
-}
-
-// deviceTargets GET /api/device/targets：返回可签账号清单 + 变体常量 + 只读状态（§7.3）。
-// 惰性生成：缺画像则即时合成落盘；已有则复用（仅字段 16 随交接刷新）。
-func (h *Handler) deviceTargets(w http.ResponseWriter, r *http.Request) {
-	kinds := []provider.Kind{provider.WorkBuddy, provider.WorkBuddyAI}
-	if ch := strings.TrimSpace(r.URL.Query().Get("channel")); ch != "" {
-		k, ok := deviceChannelKind(ch)
-		if !ok {
-			http.Error(w, "unknown channel: "+ch, http.StatusBadRequest)
-			return
-		}
-		kinds = []provider.Kind{k}
-	}
-	now := time.Now()
-	targets := []deviceTarget{}
-	for _, k := range kinds {
-		rt := h.getRuntime(k)
-		if rt == nil || rt.Pool == nil {
-			continue
-		}
-		v, ok := deviceprofile.VariantByKind(k.String())
-		if !ok {
-			continue
-		}
-		for _, st := range rt.Pool.List() {
-			if st.Disabled {
-				continue // 只列可签账号（已登录、非禁用）；session_dead 仍列出（供客户端供 token + GUI 标红）
-			}
-			acct := rt.Pool.AuthByUID(st.UID)
-			if acct == nil {
-				continue
-			}
-			prof, err := h.deviceProfiles.Profile(k.String(), st.UID, v, now)
-			if err != nil {
-				log.Printf("device targets: profile uid=%s channel=%s err=%v", st.UID, k, err)
-				http.Error(w, "profile synthesis failed", http.StatusInternalServerError)
-				return
-			}
-			targets = append(targets, deviceTarget{
-				Channel:           k.String(),
-				UID:               st.UID,
-				Nickname:          st.Nickname,
-				Variant:           v.Variant,
-				ChannelID:         v.ChannelID,
-				Product:           v.Product,
-				Version:           v.Version,
-				TMFURL:            v.TMFURL,
-				Profile:           prof,
-				TokenExpiresAt:    deviceTokenExpiresAt(acct, now),
-				SessionDead:       st.SessionDead,
-				SessionDeadReason: st.SessionDeadReason,
-			})
-		}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"targets": targets})
+	return nil
 }
 
 // maxDeviceTokenBytes 是 D3 的 token 体积上限（128KiB）。
@@ -708,14 +600,16 @@ func validateDeviceToken(tok string) error {
 	return nil
 }
 
-// deviceToken PUT /api/device/token：渠道化推送设备令牌（§7.4）。
-// 校验 channel∈{workbuddy,workbuddyai}、uid 属于该渠道、token 满足 D3；通过后写
-// auth.Extra[device_token/device_token_expires_at]（ttl 默认600/上限3600），原子落盘热生效。
-// 旧 /settings/device-token 端点保持原样（不加 D3，仍只作用 Intl）。
+// deviceToken PUT /api/device/token：推送渠道级设备令牌（owner 12-30 令，渠道级）。
+// body: {"channel": "workbuddy|workbuddyai", "token": "...", "ttl_seconds": 600}。
+// token 是设备级凭证（一条真机 token 全渠道账号共用），校验 D3（单行可见 ASCII
+// + ≤128KiB）后写该渠道 upstream 客户端的 DevToken 存储（落盘 data/device-token-<channel>.json，
+// 热生效不用重启）。ttl 默认 600、上限 3600。
+// 旧 /settings/device-token 端点也改写同一存储（作用于 workbuddyai），调用方无感。
 func (h *Handler) deviceToken(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Channel    string `json:"channel"`
-		UID        string `json:"uid"`
+		UID        string `json:"uid,omitempty"` // 兼容旧客户端字段；渠道级忽略
 		Token      string `json:"token"`
 		TTLSeconds int    `json:"ttl_seconds"`
 	}
@@ -729,27 +623,21 @@ func (h *Handler) deviceToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid channel: "+channel, http.StatusBadRequest)
 		return
 	}
-	uid := strings.TrimSpace(body.UID)
-	if uid == "" {
-		http.Error(w, "uid required", http.StatusBadRequest)
-		return
-	}
 	if err := validateDeviceToken(body.Token); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
 	rt := h.getRuntime(kind)
-	if rt == nil || rt.Pool == nil {
+	if rt == nil {
 		http.Error(w, channel+" runtime not available", http.StatusServiceUnavailable)
 		return
 	}
-	acct := rt.Pool.AuthByUID(uid)
-	if acct == nil {
-		http.Error(w, "uid not found in channel "+channel, http.StatusBadRequest)
+	st := channelDevStore(rt)
+	if st == nil {
+		http.Error(w, channel+" upstream has no device token store wired", http.StatusServiceUnavailable)
 		return
 	}
-
 	ttl := body.TTLSeconds
 	if ttl <= 0 {
 		ttl = 600
@@ -758,23 +646,47 @@ func (h *Handler) deviceToken(w http.ResponseWriter, r *http.Request) {
 		ttl = 3600 // 设备令牌本就分钟级有效期，超长说明调用方口径错了
 	}
 	expiresAt := time.Now().Add(time.Duration(ttl) * time.Second).Unix()
-	if err := acct.SetExtrasAndSave(map[string]string{
-		"device_token":            body.Token,
-		"device_token_expires_at": strconv.FormatInt(expiresAt, 10),
-	}); err != nil {
-		log.Printf("device token save failed platform=%s uid=%s err=%v", channel, uid, err)
+	if err := st.Set(body.Token, expiresAt); err != nil {
+		log.Printf("device token save failed platform=%s err=%v", channel, err)
 		http.Error(w, "save failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	// 零 token 落日志：只记前缀是否存在与长度，绝不打印明文。
-	log.Printf("device token set platform=%s uid=%s ttl=%d v3=%t token_len=%d",
-		channel, uid, ttl, strings.HasPrefix(body.Token, "v3:"), len(body.Token))
+	log.Printf("device token set platform=%s ttl=%d v3=%t token_len=%d",
+		channel, ttl, strings.HasPrefix(body.Token, "v3:"), len(body.Token))
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"updated":    1,
+		"channel":    channel,
 		"ttl":        ttl,
 		"expires_at": expiresAt,
+	})
+}
+
+// deviceTokenStatus GET /api/device/token?channel=workbuddy：渠道级令牌状态。
+// 返回 {"channel": ..., "token_expires_at": N}（无 token/已过期 ⇒ 0）。
+// 客户端据此决定是否续签重推（剩余 < 120s 即续签）。
+func (h *Handler) deviceTokenStatus(w http.ResponseWriter, r *http.Request) {
+	channel := strings.TrimSpace(r.URL.Query().Get("channel"))
+	kind, ok := deviceChannelKind(channel)
+	if !ok {
+		http.Error(w, "invalid channel: "+channel, http.StatusBadRequest)
+		return
+	}
+	rt := h.getRuntime(kind)
+	if rt == nil {
+		http.Error(w, channel+" runtime not available", http.StatusServiceUnavailable)
+		return
+	}
+	st := channelDevStore(rt)
+	var exp int64
+	if st != nil {
+		exp = st.ExpiresAt()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"channel":          channel,
+		"token_expires_at": exp,
 	})
 }
 

@@ -46,6 +46,7 @@ func captureChat(t *testing.T, uid string, body string) http.Header {
 	defer srv.Close()
 
 	c := NewWithBase(srv.URL)
+	c.DevToken = testTokenStore()
 	c.IdleTimeout = time.Minute
 	a := &auth.Auth{Kind: "workbuddyai", AccessToken: "test-token", UID: uid, Extra: map[string]string{"device_token": "v3:test-device-token"}}
 	rc, status, _, err := c.ChatStream(a, []byte(body))

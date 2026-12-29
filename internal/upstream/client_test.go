@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"wild-work/internal/auth"
+	"wild-work/internal/devtoken"
 )
 
 func TestClassify(t *testing.T) {
@@ -75,8 +76,18 @@ func testClient(fn rtFunc) *Client {
 		BillingBaseCN:   "https://billing.example",
 		ChatBaseGlobal:  "https://gchat.example",
 		BillingBaseGlob: "https://gbilling.example",
+		DevToken:        testTokenStore(),
 	}
 }
+
+
+// testTokenStore 返回带一条长期有效渠道 token 的存储（测试用）。
+func testTokenStore() *devtoken.Store {
+	st := devtoken.NewStore("")
+	_ = st.Set("v3:test", time.Now().Add(time.Hour).Unix())
+	return st
+}
+
 
 func TestRefreshSuccess(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
@@ -152,7 +163,7 @@ func TestChatStreamSendsHeadersAndStreamTrue(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
 		}, nil
 	})
-	a := &auth.Auth{AccessToken: "at", UID: "u1", EnterpriseID: "e1", Extra: map[string]string{ExtraDeviceToken: "v3:test"}}
+	a := &auth.Auth{AccessToken: "at", UID: "u1", EnterpriseID: "e1"}
 	rc, status, respBody, err := c.ChatStream(a, []byte(`{"model":"glm-5.2","messages":[]}`))
 	if err != nil || status != 200 {
 		t.Fatalf("chat: status=%d err=%v", status, err)
@@ -174,7 +185,7 @@ func TestChatStreamHardCreditError(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		return jsonResp(402, `{"code":1,"msg":"余额不足"}`), nil
 	})
-	a := &auth.Auth{AccessToken: "at", UID: "u1", Extra: map[string]string{ExtraDeviceToken: "v3:test"}}
+	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 	_, status, respBody, err := c.ChatStream(a, []byte(`{}`))
 	if status != 402 {
 		t.Errorf("status=%d", status)
@@ -288,7 +299,7 @@ func TestChatStreamIdleMonitorBreaksStalledStream(t *testing.T) {
 		}, nil
 	})
 	c.IdleTimeout = 50 * time.Millisecond
-	a := &auth.Auth{AccessToken: "at", UID: "u1", Extra: map[string]string{ExtraDeviceToken: "v3:test"}}
+	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 
 	rc, status, _, err := c.ChatStream(a, []byte(`{}`))
 	if err != nil || status != 200 {

@@ -381,7 +381,7 @@ func TestChatStreamWireBodySanitized(t *testing.T) {
 		gotBody, _ = io.ReadAll(r.Body)
 		return jsonResp(200, "data: [DONE]\n\n"), nil
 	})
-	a := &auth.Auth{AccessToken: "at", UID: "u1", EnterpriseID: "e1", Extra: map[string]string{ExtraDeviceToken: "v3:test"}}
+	a := &auth.Auth{AccessToken: "at", UID: "u1", EnterpriseID: "e1"}
 
 	body := []byte(`{"model":"glm-5.2","messages":[` +
 		`{"role":"system","content":"` + ccIdentity + ` ` + ccHeader + `"},` +

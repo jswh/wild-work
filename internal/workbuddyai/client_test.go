@@ -4,12 +4,15 @@ import (
 	"errors"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"wild-work/internal/auth"
 	"wild-work/internal/provider"
 )
+
+var gotCh = make(chan string, 8)
 
 // TestPrepareBodyForcesStream 上游拒绝非流式请求（实测 code=11101）。
 func TestPrepareBodyForcesStream(t *testing.T) {
@@ -290,18 +293,34 @@ func TestStaticModelsSane(t *testing.T) {
 // TestChatHeadersRequiresDeviceToken 缺少 device_token 时 chatStreamOnce 返回
 // ErrChannelUnavailable（渠道级可降级错误，走降级链换备胎，不 502 透传）；
 // 有 token 时注入头且无错误（owner 12-28 批准，task #wild-work:#31）。
-func TestChatHeadersRequiresDeviceToken(t *testing.T) {
-	// 有 token：chatHeaders 注入头且无错误。
-	req, _ := http.NewRequest(http.MethodPost, "https://www.workbuddy.ai/api/chat", nil)
-	if err := chatHeaders(req, &auth.Auth{UID: "u1", AccessToken: "tok", Extra: map[string]string{"device_token": "v3:abc"}}, "c1", "t1"); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+// TestChatStreamOnceInjectsChannelToken 有渠道级 token 时注入 X-Device-Token 头；
+// 缺 token 时 chatStreamOnce 返回 ErrChannelUnavailable（渠道级可降级错误，走降级链
+// 换备胎，不 502 透传）（owner 12-28 批准 #31；渠道级改造 owner 12-30 令）。
+func TestChatStreamOnceInjectsChannelToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCh <- r.Header.Get("X-Device-Token")
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	// 有 token：注入头且无错误。
+	c := &Client{Base: srv.URL, HTTP: srv.Client(), DevToken: testTokenStore()}
+	rc, status, _, err := c.chatStreamOnce(&auth.Auth{UID: "u1", AccessToken: "tok"}, []byte("{}"), "c1", "t1")
+	if err != nil || status != 200 {
+		t.Fatalf("chatStreamOnce: status=%d err=%v", status, err)
 	}
-	if v := req.Header.Get("X-Device-Token"); v != "v3:abc" {
+	if rc != nil {
+		rc.Close()
+	}
+	if v := <-gotCh; v != "v3:abc" {
 		t.Fatalf("X-Device-Token = %q, want v3:abc", v)
 	}
-	// 无 token：chatStreamOnce 返回 ErrChannelUnavailable（渠道级可降级）。
-	c := &Client{Base: "http://127.0.0.1:1", HTTP: http.DefaultClient}
-	_, _, _, err := c.chatStreamOnce(&auth.Auth{UID: "u1", AccessToken: "tok"}, []byte("{}"), "c1", "t1")
+
+	// 无 token：返回 ErrChannelUnavailable（渠道级可降级）。
+	c2 := &Client{Base: srv.URL, HTTP: srv.Client()}
+	_, _, _, err = c2.chatStreamOnce(&auth.Auth{UID: "u1", AccessToken: "tok"}, []byte("{}"), "c1", "t1")
 	if err == nil {
 		t.Fatalf("expected error when device_token missing")
 	}

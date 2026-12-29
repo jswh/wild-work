@@ -4,38 +4,22 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"wild-work/internal/auth"
+	"wild-work/internal/devtoken"
 	"wild-work/internal/provider"
 )
 
-func expStr(t time.Time) string { return strconv.FormatInt(t.Unix(), 10) }
-
-// TestDeviceTokenOfExpiry 过期 token 必须按「缺 token」处理（返回空）。
-func TestDeviceTokenOfExpiry(t *testing.T) {
-	now := time.Now()
-	cases := []struct {
-		name  string
-		extra map[string]string
-		want  string
-	}{
-		{"无 token", map[string]string{}, ""},
-		{"有 token 无过期信息", map[string]string{ExtraDeviceToken: "v3:abc"}, "v3:abc"},
-		{"未过期", map[string]string{ExtraDeviceToken: "v3:abc", ExtraDeviceTokenExpiresAt: expStr(now.Add(5 * time.Minute))}, "v3:abc"},
-		{"已过期", map[string]string{ExtraDeviceToken: "v3:abc", ExtraDeviceTokenExpiresAt: expStr(now.Add(-time.Minute))}, ""},
-		{"过期时间脏数据", map[string]string{ExtraDeviceToken: "v3:abc", ExtraDeviceTokenExpiresAt: "not-a-number"}, "v3:abc"},
-	}
-	for _, c := range cases {
-		a := &auth.Auth{UID: "u1", Extra: c.extra}
-		if got := deviceTokenOf(a); got != c.want {
-			t.Fatalf("%s: deviceTokenOf = %q, want %q", c.name, got, c.want)
-		}
-	}
+// testTokenStore 返回带一条长期有效渠道 token 的存储（测试用；token 可定制）。
+func testTokenStoreWith(tok string) *devtoken.Store {
+	st := devtoken.NewStore("")
+	_ = st.Set(tok, time.Now().Add(time.Hour).Unix())
+	return st
 }
+
 
 // TestChatStreamRequiresDeviceToken 缺 token 时不发请求，返回 ErrChannelUnavailable。
 func TestChatStreamRequiresDeviceToken(t *testing.T) {
@@ -68,11 +52,10 @@ func TestChatStreamExpiredTokenRefuses(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := &Client{ChatBaseCN: srv.URL, HTTP: srv.Client(), IdleTimeout: 0}
-	a := &auth.Auth{UID: "u1", AccessToken: "tok", Extra: map[string]string{
-		ExtraDeviceToken:          "v3:abc",
-		ExtraDeviceTokenExpiresAt: expStr(time.Now().Add(-time.Minute)),
-	}}
+	c := &Client{ChatBaseCN: srv.URL, HTTP: srv.Client(), IdleTimeout: 0,
+		DevToken: testTokenStoreWith("v3:abc")}
+	_ = c.DevToken.Set("v3:abc", time.Now().Add(-time.Minute).Unix())
+	a := &auth.Auth{UID: "u1", AccessToken: "tok"}
 
 	rc, _, _, err := c.ChatStream(a, []byte("{}"))
 	if rc != nil {
@@ -137,11 +120,9 @@ func TestChatStreamSendsDeviceToken(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := &Client{ChatBaseCN: srv.URL, HTTP: srv.Client(), IdleTimeout: 0}
-	a := &auth.Auth{UID: "u1", AccessToken: "tok", Extra: map[string]string{
-		ExtraDeviceToken:          "v3:abc",
-		ExtraDeviceTokenExpiresAt: expStr(time.Now().Add(5 * time.Minute)),
-	}}
+	c := &Client{ChatBaseCN: srv.URL, HTTP: srv.Client(), IdleTimeout: 0,
+		DevToken: testTokenStoreWith("v3:abc")}
+	a := &auth.Auth{UID: "u1", AccessToken: "tok"}
 
 	rc, status, _, err := c.ChatStream(a, []byte("{}"))
 	if err != nil {
@@ -166,8 +147,8 @@ func TestChatStream12153ClassifiedSessionDead(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := &Client{ChatBaseCN: srv.URL, HTTP: srv.Client(), IdleTimeout: 0}
-	a := &auth.Auth{UID: "u1", AccessToken: "tok", Extra: map[string]string{ExtraDeviceToken: "v3:abc"}}
+	c := &Client{ChatBaseCN: srv.URL, HTTP: srv.Client(), IdleTimeout: 0, DevToken: testTokenStore()}
+	a := &auth.Auth{UID: "u1", AccessToken: "tok"}
 	rc, status, respBody, err := c.ChatStream(a, []byte("{}"))
 	if rc != nil {
 		rc.Close()
@@ -180,23 +161,6 @@ func TestChatStream12153ClassifiedSessionDead(t *testing.T) {
 	}
 	if got := Classify(status, string(respBody)); got != ErrSessionDead {
 		t.Fatalf("Classify = %v, want ErrSessionDead", got)
-	}
-}
-
-// TestChatHeadersInjectsDeviceToken 校验 ChatHeaders 按 token 有无设置头。
-func TestChatHeadersInjectsDeviceToken(t *testing.T) {
-	withTok := &auth.Auth{UID: "u1", AccessToken: "tok", Extra: map[string]string{ExtraDeviceToken: "v3:xyz"}}
-	req, _ := http.NewRequest(http.MethodPost, "http://example/", nil)
-	ChatHeaders(req, withTok, "", "")
-	if got := req.Header.Get("X-Device-Token"); got != "v3:xyz" {
-		t.Fatalf("X-Device-Token = %q, want v3:xyz", got)
-	}
-
-	noTok := &auth.Auth{UID: "u1", AccessToken: "tok"}
-	req2, _ := http.NewRequest(http.MethodPost, "http://example/", nil)
-	ChatHeaders(req2, noTok, "", "")
-	if got := req2.Header.Get("X-Device-Token"); got != "" {
-		t.Fatalf("X-Device-Token should be absent, got %q", got)
 	}
 }
 

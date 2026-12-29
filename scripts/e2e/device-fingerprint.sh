@@ -41,4 +41,4 @@ if ! command -v go >/dev/null 2>&1; then
 fi
 
 exec env GOPROXY="${GOPROXY:-https://goproxy.cn,direct}" \
-  go test ./internal/app/ -run '^TestE2E_DF' -count=1 -v "$@"
+  go test ./internal/app/ -run '^TestE2E_Device' -count=1 -v "$@"

@@ -4563,6 +4563,17 @@ ledger/stats 文件，而 `App.Close()` 原先不等它收尾 —— Windows 上
 
 ---
 
+# wild-work v2.16.1（未发布，本地 master）
+
+## workbuddy 设备令牌改渠道级（R187）——取代 v2.16.0 的每账号口径
+
+- **变更动机**：v2.16.0 合成 CN 画像 token 首次实机验证即被上游风控拒绝（同 token 首条 chat 200、46 秒后 401 → 会话吊销）。owner 拍板：放弃每账号合成指纹路线，改用**一条真机 token 全渠道共用**（token 是设备级凭证，绑定发生在上游登录时会话↔设备）。
+- **ww 侧**：新增 `internal/devtoken.Store`（渠道级唯一真源，落盘 `data/device-token-<channel>.json`）；CN/Intl 两渠道 chat 门禁与 `X-Device-Token` 注入均读渠道存储；**登录/refresh 请求自带 X-Device-Token**（重登即重置上游「会话↔设备」绑定状态）；`PUT /api/device/token` 改渠道级（uid 忽略）、新增 `GET /api/device/token?channel=` 状态查询；`GET /api/device/targets` 下线；`internal/deviceprofile` 包删除；旧 `/settings/device-token*` 契约不变、改写 workbuddyai 渠道存储。
+- **急停开关**：`disable_cn_device_token_gate`（或 env `WILDWORK_CN_DEVICE_TOKEN_GATE=off`）恢复「无 token 也照发」的旧行为。
+- **客户端（owner 自改）**：启动即用真机画像（SDK 默认自采集，不注入合成指纹）签 token 推渠道级端点，剩余 <120s 自动续签重推。
+
+---
+
 # wild-work v2.16.0
 
 ## workbuddy 设备指纹 + Windows 签名客户端（R186）

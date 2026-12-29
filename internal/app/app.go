@@ -1072,30 +1072,19 @@ var regionForLogin = "cn"
 // 与 regionForLogin 同款模式：StartLoginFor 发起前写入。
 var loginDeviceTokenCN string
 
-// cnLoginDeviceToken 取国内版渠道当前有效的一条设备令牌（多账号时取剩余寿命最长者）。
+// cnLoginDeviceToken 取国内版渠道当前有效的设备令牌（渠道级唯一真源 DevToken）。
 // 找不到返回空串，登录退回无 token 行为。
 func cnLoginDeviceToken(a *App) string {
-	auths, err := auth.LoadWorkBuddyDir(a.cfg.AuthDir, "cn")
-	if err != nil {
+	rt := a.runtime(provider.WorkBuddy)
+	if rt == nil {
 		return ""
 	}
-	best, bestExp := "", int64(0)
-	now := time.Now().Unix()
-	for _, au := range auths {
-		tok := upstream.DeviceTokenOf(au)
-		if tok == "" {
-			continue
-		}
-		snap := au.ExtraSnapshot(upstream.ExtraDeviceTokenExpiresAt)
-		exp, perr := strconv.ParseInt(snap[upstream.ExtraDeviceTokenExpiresAt], 10, 64)
-		if perr != nil || exp <= 0 {
-			exp = now // 无过期信息按有效处理，与 deviceTokenOf 同口径
-		}
-		if exp >= bestExp {
-			best, bestExp = tok, exp
-		}
+	c, ok := rt.Upstream.(*upstream.Client)
+	if !ok || c == nil || c.DevToken == nil {
+		return ""
 	}
-	return best
+	tok, _ := c.DevToken.Valid()
+	return tok
 }
 
 // lobsterAICallbackPort LobsterAI 回调端口（0=随机）；由 App 发起登录前写入。
