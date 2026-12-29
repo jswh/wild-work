@@ -152,7 +152,7 @@ func TestChatStreamSendsHeadersAndStreamTrue(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
 		}, nil
 	})
-	a := &auth.Auth{AccessToken: "at", UID: "u1", EnterpriseID: "e1"}
+	a := &auth.Auth{AccessToken: "at", UID: "u1", EnterpriseID: "e1", Extra: map[string]string{ExtraDeviceToken: "v3:test"}}
 	rc, status, respBody, err := c.ChatStream(a, []byte(`{"model":"glm-5.2","messages":[]}`))
 	if err != nil || status != 200 {
 		t.Fatalf("chat: status=%d err=%v", status, err)
@@ -174,7 +174,7 @@ func TestChatStreamHardCreditError(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		return jsonResp(402, `{"code":1,"msg":"余额不足"}`), nil
 	})
-	a := &auth.Auth{AccessToken: "at", UID: "u1"}
+	a := &auth.Auth{AccessToken: "at", UID: "u1", Extra: map[string]string{ExtraDeviceToken: "v3:test"}}
 	_, status, respBody, err := c.ChatStream(a, []byte(`{}`))
 	if status != 402 {
 		t.Errorf("status=%d", status)
@@ -288,7 +288,7 @@ func TestChatStreamIdleMonitorBreaksStalledStream(t *testing.T) {
 		}, nil
 	})
 	c.IdleTimeout = 50 * time.Millisecond
-	a := &auth.Auth{AccessToken: "at", UID: "u1"}
+	a := &auth.Auth{AccessToken: "at", UID: "u1", Extra: map[string]string{ExtraDeviceToken: "v3:test"}}
 
 	rc, status, _, err := c.ChatStream(a, []byte(`{}`))
 	if err != nil || status != 200 {

@@ -63,6 +63,11 @@ func ChatHeaders(req *http.Request, a *auth.Auth, conv, turn string) {
 	} else {
 		req.Header.Set("X-No-Authorization", "1")
 	}
+	// 图灵盾设备令牌：仅在有可用 token 时携带（缺/过期由 ChatStream 前置拦截为
+	// 渠道级不可用，根本不会走到这里发请求）。与 workbuddyai 独立持一份口径。
+	if tok := deviceTokenOf(a); tok != "" {
+		req.Header.Set("X-Device-Token", tok)
+	}
 	if a.UID != "" {
 		req.Header.Set("X-User-Id", a.UID)
 	} else {
@@ -153,5 +158,3 @@ func acceptLanguageFor(a *auth.Auth) string {
 	}
 	return "zh-CN"
 }
-
-

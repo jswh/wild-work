@@ -37,7 +37,7 @@ func captureCNChat(t *testing.T, uid, body string) http.Header {
 		ChatBaseCN:  srv.URL,
 		IdleTimeout: time.Minute,
 	}
-	a := &auth.Auth{Kind: "workbuddy", AccessToken: "test-token", UID: uid}
+	a := &auth.Auth{Kind: "workbuddy", AccessToken: "test-token", UID: uid, Extra: map[string]string{ExtraDeviceToken: "v3:test"}}
 	rc, status, _, err := c.ChatStream(a, []byte(body))
 	if err != nil {
 		t.Fatalf("ChatStream transport error: %v", err)

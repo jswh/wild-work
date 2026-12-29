@@ -320,6 +320,11 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 // 非 2xx 时 rc 为 nil、body 为上游响应体（供调用方 Classify(status, string(body))）、err 为 nil；
 // 只有传输层失败才返回 err。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	// 缺 device_token（或已过期）时不发请求，但返回渠道级可降级错误（走降级链换备胎，
+	// 而不是 502 透传），不罚号不冷却。与 workbuddyai 行为一致。
+	if v := deviceTokenOf(a); v == "" {
+		return nil, 0, nil, &provider.Error{Kind: provider.ErrChannelUnavailable, Status: 0, Msg: "missing X-Device-Token in account Extra; refuse to send without device token"}
+	}
 	url := c.chatBase(a) + "/v2/chat/completions"
 	// prepared：脱敏后的最终请求体（ChatStream 级保留一份，ErrContentBlocked 时
 	// 供 diag 落盘——落的是发往上游的真实字节，不是调用方原始 body）。
