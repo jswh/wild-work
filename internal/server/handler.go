@@ -312,6 +312,7 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("PUT /settings/device-token", h.withAuth(h.setDeviceToken))
 	h.mux.HandleFunc("PUT /settings/device-token/accounts/{uid}", h.withAuth(h.setDeviceTokenForAccount))
 	h.mux.HandleFunc("GET /api/device/targets", h.withAuth(h.deviceTargets))
+	h.mux.HandleFunc("PUT /api/device/token", h.withAuth(h.deviceToken))
 	h.mux.HandleFunc("GET /healthz", h.healthz)
 	if cfg.WebUI != nil {
 		// no-cache 强制浏览器每次 revalidate：embed 资源随二进制更新，若不加，
@@ -685,6 +686,96 @@ func (h *Handler) deviceTargets(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"targets": targets})
+}
+
+// maxDeviceTokenBytes 是 D3 的 token 体积上限（128KiB）。
+const maxDeviceTokenBytes = 131072
+
+// validateDeviceToken 实现 D3：单行可见 ASCII(0x21..0x7E) + ≤128KiB；v3: 前缀不参与判定
+// （只记日志，非 v3: 也照收——形态由字符+长度决定）。
+func validateDeviceToken(tok string) error {
+	if tok == "" {
+		return fmt.Errorf("token required")
+	}
+	if len(tok) > maxDeviceTokenBytes {
+		return fmt.Errorf("token too long: %d bytes (max %d)", len(tok), maxDeviceTokenBytes)
+	}
+	for i := 0; i < len(tok); i++ {
+		if b := tok[i]; b < 0x21 || b > 0x7E {
+			return fmt.Errorf("token contains non-visible byte 0x%02x at offset %d (must be single-line visible ASCII)", b, i)
+		}
+	}
+	return nil
+}
+
+// deviceToken PUT /api/device/token：渠道化推送设备令牌（§7.4）。
+// 校验 channel∈{workbuddy,workbuddyai}、uid 属于该渠道、token 满足 D3；通过后写
+// auth.Extra[device_token/device_token_expires_at]（ttl 默认600/上限3600），原子落盘热生效。
+// 旧 /settings/device-token 端点保持原样（不加 D3，仍只作用 Intl）。
+func (h *Handler) deviceToken(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Channel    string `json:"channel"`
+		UID        string `json:"uid"`
+		Token      string `json:"token"`
+		TTLSeconds int    `json:"ttl_seconds"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	channel := strings.TrimSpace(body.Channel)
+	kind, ok := deviceChannelKind(channel)
+	if !ok {
+		http.Error(w, "invalid channel: "+channel, http.StatusBadRequest)
+		return
+	}
+	uid := strings.TrimSpace(body.UID)
+	if uid == "" {
+		http.Error(w, "uid required", http.StatusBadRequest)
+		return
+	}
+	if err := validateDeviceToken(body.Token); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	rt := h.getRuntime(kind)
+	if rt == nil || rt.Pool == nil {
+		http.Error(w, channel+" runtime not available", http.StatusServiceUnavailable)
+		return
+	}
+	acct := rt.Pool.AuthByUID(uid)
+	if acct == nil {
+		http.Error(w, "uid not found in channel "+channel, http.StatusBadRequest)
+		return
+	}
+
+	ttl := body.TTLSeconds
+	if ttl <= 0 {
+		ttl = 600
+	}
+	if ttl > 3600 {
+		ttl = 3600 // 设备令牌本就分钟级有效期，超长说明调用方口径错了
+	}
+	expiresAt := time.Now().Add(time.Duration(ttl) * time.Second).Unix()
+	if err := acct.SetExtrasAndSave(map[string]string{
+		"device_token":            body.Token,
+		"device_token_expires_at": strconv.FormatInt(expiresAt, 10),
+	}); err != nil {
+		log.Printf("device token save failed platform=%s uid=%s err=%v", channel, uid, err)
+		http.Error(w, "save failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	// 零 token 落日志：只记前缀是否存在与长度，绝不打印明文。
+	log.Printf("device token set platform=%s uid=%s ttl=%d v3=%t token_len=%d",
+		channel, uid, ttl, strings.HasPrefix(body.Token, "v3:"), len(body.Token))
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"updated":    1,
+		"ttl":        ttl,
+		"expires_at": expiresAt,
+	})
 }
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
