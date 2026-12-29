@@ -9,6 +9,7 @@ from .config import Config, default_config_path
 from .api import Api, ApiError, Target
 from .signer import Signer, SignResult, FakeSigner
 from .engine import Engine, AccountState
+from .frida_signer import FridaSigner, SignError
 
 __all__ = [
     "Config",
@@ -21,4 +22,6 @@ __all__ = [
     "FakeSigner",
     "Engine",
     "AccountState",
+    "FridaSigner",
+    "SignError",
 ]
