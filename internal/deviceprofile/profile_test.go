@@ -31,8 +31,8 @@ func TestSynthesizeDifferentSeedsDiffer(t *testing.T) {
 	a := Synthesize("seed-alpha", IntlVariant(), now)
 	b := Synthesize("seed-beta", IntlVariant(), now)
 	diff := diffFields(a, b)
-	if len(diff) == 0 {
-		t.Fatalf("expected different seeds to differ, got identical profiles")
+	if !diff["1"] || !diff["2"] {
+		t.Fatalf("expected hostname (1) and suffix (2) to differ across seeds; diff=%v", keysOf(diff))
 	}
 }
 
@@ -49,7 +49,8 @@ func TestOnlyTimeFieldsDependOnNow(t *testing.T) {
 	}
 }
 
-// TestRefreshOnlyChangesField16 asserts the handoff refresh touches only "16".
+// TestRefreshOnlyChangesField16 asserts the handoff refresh touches only "16",
+// returns an independent copy, and never normalizes other fields (e.g. 18).
 func TestRefreshOnlyChangesField16(t *testing.T) {
 	base := Synthesize("seed-y", IntlVariant(), fixedNow())
 	refreshed := Refresh(base, fixedNow().Add(10*time.Minute))
@@ -61,8 +62,19 @@ func TestRefreshOnlyChangesField16(t *testing.T) {
 		t.Fatalf("field 16 not updated: %q", refreshed["16"])
 	}
 	// Mutating the returned copy must not affect the original.
-	if base["16"] == refreshed["16"] {
-		t.Fatalf("Refresh must return a copy, original field 16 changed")
+	refreshed["18"] = "MUTATED"
+	if base["18"] == "MUTATED" {
+		t.Fatalf("Refresh must return an independent copy")
+	}
+	// Refresh must not re-pad an unpadded field 18 (only field 16 may change).
+	p := Synthesize("seed-z", IntlVariant(), fixedNow())
+	p["18"] = "ShortBrand"
+	r := Refresh(p, fixedNow().Add(time.Minute))
+	if r["18"] != "ShortBrand" {
+		t.Fatalf("Refresh must not normalize field 18: %q", r["18"])
+	}
+	if d := diffFields(p, r); len(d) != 1 || !d["16"] {
+		t.Fatalf("Refresh must only change field 16 even with unpadded 18; diff=%v", keysOf(d))
 	}
 }
 

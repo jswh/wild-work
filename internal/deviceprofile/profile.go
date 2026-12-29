@@ -199,15 +199,15 @@ func Synthesize(seed string, v Variant, now time.Time) Profile {
 }
 
 // Refresh returns a copy of p with only the volatile generation timestamp
-// (field "16") updated to now. All other fields (including boot time "8") are
-// preserved so the upstream continues to see the same machine.
+// (field "16") updated to now. All other fields (including boot time "8" and
+// the CPU brand "18") are copied verbatim so the upstream continues to see the
+// same machine; persisted profiles are already finalized/padded.
 func Refresh(p Profile, now time.Time) Profile {
 	out := make(Profile, len(p))
 	for k, val := range p {
 		out[k] = val
 	}
 	out["16"] = strconv.FormatInt(now.UnixMilli(), 10)
-	out["18"] = padBrand(out["18"])
 	return out
 }
 
@@ -269,7 +269,7 @@ func Validate(p Profile) error {
 	if p["19"] != "GenuineIntel" && p["19"] != "AuthenticAMD" {
 		return fmt.Errorf("deviceprofile: field 19 must be a known CPU vendor, got %q", p["19"])
 	}
-	if len(p["17"]) != 16 {
+	if len(p["17"]) != 16 || !isHex(p["17"]) {
 		return fmt.Errorf("deviceprofile: field 17 must be a 16-hex CPUID, got %q", p["17"])
 	}
 	if !strings.HasPrefix(p["13"], "file_") {
@@ -295,6 +295,16 @@ func Validate(p Profile) error {
 	return nil
 }
 
+// isHex reports whether s consists solely of hexadecimal digits.
+func isHex(s string) bool {
+	for _, c := range s {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 // padBrand right-pads a CPU brand string with spaces to the fixed field width.
 func padBrand(brand string) string {
 	brand = strings.TrimRight(brand, " ")
@@ -311,7 +321,10 @@ type rng struct{ state uint64 }
 
 func newRNG(seed string) *rng {
 	h := sha256.Sum256([]byte(seed))
-	s := binary.BigEndian.Uint64(h[:8])
+	// Fold all 32 bytes so distinct seeds are far less likely to collide via a
+	// shared 8-byte prefix.
+	s := binary.BigEndian.Uint64(h[0:8]) ^ binary.BigEndian.Uint64(h[8:16]) ^
+		binary.BigEndian.Uint64(h[16:24]) ^ binary.BigEndian.Uint64(h[24:32])
 	if s == 0 {
 		s = 0x9e3779b97f4a7c15
 	}
