@@ -18,6 +18,7 @@ import (
 
 	"wild-work/internal/auth"
 	"wild-work/internal/config"
+	"wild-work/internal/deviceprofile"
 	"wild-work/internal/ledger"
 	"wild-work/internal/loopguard"
 	"wild-work/internal/pool"
@@ -127,6 +128,10 @@ type Config struct {
 	// RepairToolPairing 转发前修补悬空 tool_call 配对（上游断流残留 → 上游整会话拒收 11148）。
 	// 这是初始值；面板保存后经 SetRepairToolPairing 热更新（不必重启）。
 	RepairToolPairing bool
+
+	// DeviceProfilesDir 是设备指纹存储目录（data/device-profiles-<channel>.json）。
+	// 空 = "data"（与便携形态默认工作目录一致）。
+	DeviceProfilesDir string
 }
 
 // stickyEntry 粘性路由记录：记录上次路由账号及连续使用次数。
@@ -145,6 +150,9 @@ type Handler struct {
 
 	ledger *ledger.Ledger     // 记账器（cfg.Ledger 透传，nil = 不记账）
 	stats  *statsEngine.Stats // 运行统计引擎（cfg.Stats 透传，nil = 不插桩）
+
+	// deviceProfiles 是每账号指纹存储（独立于 auth 文件，见 D7/D12）。
+	deviceProfiles *deviceprofile.Store
 
 	apiMu    sync.RWMutex // 保护 cfg.APIKey（面板可运行时修改）
 	stickyMu sync.RWMutex
@@ -289,6 +297,11 @@ func NewHandler(cfg Config) *Handler {
 		cfg.StickyMaxRequests = config.DefaultStickyMaxRequests
 	}
 	h := &Handler{cfg: cfg, mux: http.NewServeMux(), sticky: make(map[string]*stickyEntry), ledger: cfg.Ledger, stats: cfg.Stats, fallbacks: cfg.ModelFallbacks, efforts: cfg.ReasoningEfforts, repairPairing: cfg.RepairToolPairing}
+	profilesDir := cfg.DeviceProfilesDir
+	if profilesDir == "" {
+		profilesDir = "data"
+	}
+	h.deviceProfiles = deviceprofile.NewStore(profilesDir)
 	h.aliases = config.AliasIndex(cfg.ModelFallbacks) // 别名索引与规则同源派生（R129）
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("POST /v1/images/generations", h.withAuth(h.imagesGenerations))
@@ -298,6 +311,7 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("PUT /settings/device-token", h.withAuth(h.setDeviceToken))
 	h.mux.HandleFunc("PUT /settings/device-token/accounts/{uid}", h.withAuth(h.setDeviceTokenForAccount))
+	h.mux.HandleFunc("GET /api/device/targets", h.withAuth(h.deviceTargets))
 	h.mux.HandleFunc("GET /healthz", h.healthz)
 	if cfg.WebUI != nil {
 		// no-cache 强制浏览器每次 revalidate：embed 资源随二进制更新，若不加，
@@ -569,6 +583,108 @@ func (h *Handler) setDeviceTokenForAccounts(w http.ResponseWriter, r *http.Reque
 		"ttl":        ttl,
 		"expires_at": expiresAt,
 	})
+}
+
+// deviceTarget 是 GET /api/device/targets 的单条目标（§7.3）。
+type deviceTarget struct {
+	Channel           string                `json:"channel"`
+	UID               string                `json:"uid"`
+	Nickname          string                `json:"nickname"`
+	Variant           string                `json:"variant"`
+	ChannelID         int                   `json:"channel_id"`
+	Product           string                `json:"product"`
+	Version           string                `json:"version"`
+	TMFURL            string                `json:"tmf_url"`
+	Profile           deviceprofile.Profile `json:"profile"`
+	TokenExpiresAt    int64                 `json:"token_expires_at"`
+	SessionDead       bool                  `json:"session_dead"`
+	SessionDeadReason string                `json:"session_dead_reason"`
+}
+
+// deviceChannelKind 把 targets 的 channel 查询参映射到渠道 kind（只允许这两个内建渠道）。
+func deviceChannelKind(s string) (provider.Kind, bool) {
+	switch s {
+	case provider.WorkBuddy.String():
+		return provider.WorkBuddy, true
+	case provider.WorkBuddyAI.String():
+		return provider.WorkBuddyAI, true
+	}
+	return "", false
+}
+
+// deviceTokenExpiresAt 读取账号当前设备令牌到期时刻（Unix 秒）；无 token 或已过期返回 0
+// （§7.3：「缺省 = 无 token 或过期」）。只读，不改任何账号状态。
+func deviceTokenExpiresAt(a *auth.Auth, now time.Time) int64 {
+	snap := a.ExtraSnapshot("device_token", "device_token_expires_at")
+	if snap["device_token"] == "" {
+		return 0
+	}
+	raw := snap["device_token_expires_at"]
+	if raw == "" {
+		return 0
+	}
+	exp, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || exp <= 0 || now.Unix() >= exp {
+		return 0
+	}
+	return exp
+}
+
+// deviceTargets GET /api/device/targets：返回可签账号清单 + 变体常量 + 只读状态（§7.3）。
+// 惰性生成：缺画像则即时合成落盘；已有则复用（仅字段 16 随交接刷新）。
+func (h *Handler) deviceTargets(w http.ResponseWriter, r *http.Request) {
+	kinds := []provider.Kind{provider.WorkBuddy, provider.WorkBuddyAI}
+	if ch := strings.TrimSpace(r.URL.Query().Get("channel")); ch != "" {
+		k, ok := deviceChannelKind(ch)
+		if !ok {
+			http.Error(w, "unknown channel: "+ch, http.StatusBadRequest)
+			return
+		}
+		kinds = []provider.Kind{k}
+	}
+	now := time.Now()
+	targets := []deviceTarget{}
+	for _, k := range kinds {
+		rt := h.getRuntime(k)
+		if rt == nil || rt.Pool == nil {
+			continue
+		}
+		v, ok := deviceprofile.VariantByKind(k.String())
+		if !ok {
+			continue
+		}
+		for _, st := range rt.Pool.List() {
+			if st.Disabled {
+				continue // 只列可签账号（已登录、非禁用）；session_dead 仍列出（供客户端供 token + GUI 标红）
+			}
+			acct := rt.Pool.AuthByUID(st.UID)
+			if acct == nil {
+				continue
+			}
+			prof, err := h.deviceProfiles.Profile(k.String(), st.UID, v, now)
+			if err != nil {
+				log.Printf("device targets: profile uid=%s channel=%s err=%v", st.UID, k, err)
+				http.Error(w, "profile synthesis failed", http.StatusInternalServerError)
+				return
+			}
+			targets = append(targets, deviceTarget{
+				Channel:           k.String(),
+				UID:               st.UID,
+				Nickname:          st.Nickname,
+				Variant:           v.Variant,
+				ChannelID:         v.ChannelID,
+				Product:           v.Product,
+				Version:           v.Version,
+				TMFURL:            v.TMFURL,
+				Profile:           prof,
+				TokenExpiresAt:    deviceTokenExpiresAt(acct, now),
+				SessionDead:       st.SessionDead,
+				SessionDeadReason: st.SessionDeadReason,
+			})
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"targets": targets})
 }
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
