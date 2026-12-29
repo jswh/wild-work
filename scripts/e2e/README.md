@@ -13,6 +13,8 @@ node scripts/e2e/fallback-primary-overlap.mjs   # 降级链/备胎重叠 17 stor
 node scripts/e2e/codearts-effort.mjs            # codearts 思考档位（面板侧）8 story
 bash scripts/e2e/codearts-effort.sh             # codearts 思考档位（Go 整机层）18 例
 bash scripts/e2e/modelscope-credits.sh          # ModelScope 魔粒额度面（Go 整机层）
+bash scripts/e2e/device-fingerprint.sh          # workbuddy 设备指纹 ww 侧（Go 整机层，US1–US12）
+python3 scripts/e2e/device-client-e2e.py        # 签名客户端（Python 标准库，US13–US21）
 ```
 
 前置：Node ≥ 18（用到内建 `fetch`）、Go 工具链（脚本会 `go build ./cmd/wild-work`）。
@@ -63,6 +65,8 @@ bash scripts/e2e/modelscope-credits.sh          # ModelScope 魔粒额度面（G
 | `modelscope-credits.sh` | **Go 整机层**套件的可复跑入口（`internal/app/e2e_modelscope_*_test.go`，说明见下节） |
 | `codearts-effort.mjs` | 具体套件：codearts 思考档位在**面板侧**的 8 条 story（档位渲染 + 思考强度编辑区 ⇄ 后端落盘/热生效） |
 | `codearts-effort.sh` | 同一特性的**Go 整机层**可复跑入口（`internal/app/e2e_codearts_*_test.go`：假上游 + 真端口 + 出站 body 断言） |
+| `device-fingerprint.sh` | workbuddy 设备指纹 **ww 侧 Go 整机层**入口（`internal/app/e2e_device_*_test.go`：真 handler/端口/渠道客户端 + 假上游 + 真落盘文件） |
+| `device-client-e2e.py` / `device-client.sh` | 签名客户端 **Python 标准库** E2E（`wwdevice` 真模块 → 按契约的假 ww 真 HTTP；含 `--ww-url` 契约联调模式） |
 | `lib/harness.mjs` | 起/停 daemon + 加载面板的编排、断言收集、彩色汇总 |
 | `lib/backend.mjs` | 编译与启停真 daemon（隔离 home、空闲端口、就绪探测、config 读写） |
 | `lib/panel.mjs` | 在最小 DOM 里求值真 app.js，并把「用户手势」封装成 `typeInlineAndEnter()` 这类入口 |
@@ -195,6 +199,81 @@ Go 整机层（`modelscope-credits.sh`）同样逐条验过：
 | 费率页 `effortTag()` 恒返回空 | Node：`US-P01`（3 条） |
 | 保存思考强度时把 `*` 混进模型级列表 | Node：`US-P03`（3 条） |
 
+
+## workbuddy 设备指纹 + 签名客户端（R186）：spec → 脚本对照（下一轮 acceptance 的导航）
+
+来源 spec：`/home/jswh/.pi/dev-specs/device-fingerprint-spec.md`（task #33）。
+这套特性**没有面板 UI**（spec §2 明列为非目标），所以不走「真 app.js + 最小 DOM」那套
+Node 范式，而是两条与职责对齐的整机通道：
+
+```bash
+bash scripts/e2e/device-fingerprint.sh           # Go 整机层（US1–US12，-v）
+bash scripts/e2e/device-fingerprint.sh -run Fallback   # 附加参数透传 go test
+bash scripts/e2e/device-client.sh                # Python 标准库（US13–US21）
+python3 scripts/e2e/device-client-e2e.py         # 同（无 pytest/第三方依赖）
+```
+
+- **ww 侧（Go 整机）** `internal/app/e2e_device_{harness,fake,stories,crosslang}_test.go`：
+  真 `server.NewHandler`（真路由 + `withAuth`）+ 真 TCP 端口 + **真渠道客户端**
+  （CN `internal/upstream` / Intl `internal/workbuddyai`），所有上游基址（chat/billing/
+  refresh）注入到**假上游 httptest**；auth 文件与指纹文件**真落盘**到临时目录。
+  `X-Device-Token` 只存在于出站方向，只能在这一层由假上游记录。
+- **客户端侧（Python）** `scripts/e2e/device-client-e2e.py`：真 `wwdevice` 模块
+  （`Api` 走真 urllib HTTP、`Engine` 调度、`Config`/`viewmodel`/`instance`）打一台按
+  §7.3/§7.4 契约的**假 ww**（标准库 `http.server`，可注入断网/拒绝/需重登），
+  签名器走唯一 seam（`StubSigner`/`FakeSigner`，不碰真 SDK）。
+- **跨语言契约** `TestE2E_DFClientScriptAgainstRealWw`：把**真 Python 客户端**（免费
+  标准库、无 pytest）打到**真 Go ww**上跑「拉 targets → 签 → 回推 PUT → 回读」闭环，
+  防「两端各自绿但线协议字段名/鉴权头不一致」；无 python3 时 `t.Skip`（-v 可见）。
+
+真实/替身边界：
+
+| 部件 | 真/替 | 说明 |
+|---|---|---|
+| ww handler 路由 + `withAuth` + 真端口 | **真** | `server.NewHandler` + `httptest.NewServer` |
+| CN/Intl 渠道客户端（出站注入/缺 token 门） | **真** | `upstream.Client`/`workbuddyai.Client`，仅注入基址 |
+| 上游 | 替 | httptest 假上游，记录 `X-Device-Token`，可切 401/12153 |
+| 指纹存储 / auth 文件 | **真** | 临时目录，原子写/重登重写/损坏文件真实发生 |
+| 客户端 `Api/Engine/Config/viewmodel/instance` | **真** | 直接 import `device-client/wwdevice` |
+| 签名器 | 替 | `StubSigner`/`FakeSigner`（spec 唯一客户端 seam） |
+| 真 SDK / Frida / 托盘 / 真账号 | 无 | owner 真机验收（`device-client/ACCEPTANCE.md`） |
+
+spec 用户故事 → 脚本落点：
+
+| spec 用户故事（用户可见行为） | 脚本落点 |
+|---|---|
+| US1 Intl 账号自动生成稳定指纹 | Go `TestE2E_DFTargetsSurface` + `DFProfileStableAcrossHandoffs` |
+| US2 CN 账号同样生成稳定指纹 | 同上（CN 变体常量 `domestic`/109144/WorkBuddy/5.13.x） |
+| US3 seed+画像独立于 auth 落盘（重登不丢） | Go `TestE2E_DFLazyGenerationAndPersistenceAcrossRelogin` |
+| US4 换 token 用同一张画像（仅字段16刷新） | Go `TestE2E_DFProfileStableAcrossHandoffs` |
+| US5 惰性生成（首次拉 targets 才落盘） | Go `TestE2E_DFLazyGenerationAndPersistenceAcrossRelogin` + `DFCorruptProfileFileRecovers` |
+| US6 targets 返回账号+画像+变体常量 | Go `TestE2E_DFTargetsSurface` |
+| US7 回推 token 可指定渠道（各写各池） | Go `TestE2E_DFTokenPushAndOutboundInjection` + Python `US-07/08` |
+| US8 回推前校验 token 形态（D3） | Go `TestE2E_DFTokenFormValidation`（含 ttl 缺省/上限） |
+| US9 CN 出站也带 `X-Device-Token` | Go `TestE2E_DFTokenPushAndOutboundInjection`（假上游记录头）+ 跨语言联调 |
+| US10 缺/过期 token 走降级链（不 502、不罚号） | Go `TestE2E_DFMissingOrExpiredTokenFallback`（CN/Intl/过期/无备胎 4 子例） |
+| US11 上游 12153 标「需重登」（不 Disable） | Go `TestE2E_DF12153SessionDeadSurfaced` |
+| US12 targets 透出 token_expires_at/session_dead/nickname | Go `DFTargetsSurface`/`DF12153SessionDeadSurfaced` + Python `US-14` |
+| US13 图形客户端填地址+api_key 即连上 | Python `US-13` |
+| US14 列出账号与三态（正常/即将过期/需重登） | Python `US-14`（含需重登号仍持续供 token） |
+| US15 自动按节奏换 token（仅需要才签） | Python `US-15`（含新号纳入/删号自动停） |
+| US16 无真 SDK 也能被单测/CI 覆盖（假签名器） | Python `US-16` + 全套客户端用例均用假签名器 |
+| US17 用本机官方 SDK 签真 token | **owner 真机**（`device-client/ACCEPTANCE.md`）；Python `US-17` 仅锁 seam 声明存在 |
+| US18 配置保存本机 + api_key 受保护 | Python `US-18`（0600/脱敏/不进日志） |
+| US19 托盘/最小化/开机自启默认关 | Python `US-19`（自启默认关+持久化/单实例/无头安全导入）；托盘点击属真机手工 |
+| US20 ww 不可达/签名失败：可见错误+自动重试 | Python `US-20`（失败可见/退避不阻塞/恢复重签/后台重连） |
+| US21 签名串行（不并发争抢 SDK） | Python `US-21`（签名器重入检测 max_active=1） |
+| US22 真机 CN/Intl 各 1 号连跑 >20 次不 401/12153 | **owner 真机**（`device-client/ACCEPTANCE.md`；按 §0.1 不在本层打上游） |
+
+补充的健壮性用例（spec §7.1 / D6）：`DFCorruptProfileFileRecovers`（损坏指纹文件隔离重建、
+不拖垮 targets）、`DFConcurrentLazyGeneration`（并发首次拉 targets 不崩、身份一致）。
+
+**已知限制**：① US17（真 SDK 签真 token）与 US22（真账号 >20 次）按 spec §10/§13 只能
+owner 真机验收，本层不伪造、不触达上游；② US19 的托盘图标/最小化到托盘是真实桌面交互，
+无头层只覆盖自启/单实例/模块安全导入；③ Python 套件里的假 ww 是按 §7.3/§7.4 **重写**的
+一份契约，靠 `TestE2E_DFClientScriptAgainstRealWw` 跨语言联调 + Go 整机层锁真实 Go 契约
+来防漂移；④ 本轮**未改产品代码**，未发现阻断性产品缺陷（12153 后客户端收到 503 引导而非
+401 原文属既有产品语义，非本特性引入）。
 
 ## 基线既有失败（非本层引入，2026-12-08 记录）
 
