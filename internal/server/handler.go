@@ -1135,11 +1135,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// （app.log 20:46:00 吃 429、20:46:01 降级成功，同一分钟后续 8 个请求全绿）。
 		// 账号级 429 也会因此换模型：比让客户端直接失败更友好，代价是可能多烧
 		// 备胎额度——已由用户裁决接受。
-		// 仅重入一次（防备胎再降备胎死循环）；单账号渠道豁免（透传是惩罚豁免
-		// 不变量的设计约束）；此刻未写过任何字节（轮转失败路径天然成立——所有
-		// 写出都发生在成功流式/非流式分支内），降级头可安全补发；无规则/备胎无
-		// 容量 → fb2 为空，维持原样透传，与现状一致。
-		if fbAttempt == 0 && fallbackWorthy(res.lastKind) && !rt.SingleAccount {
+		// 仅重入一次（防备胎再降备胎死循环）；此刻未写过任何字节（轮转失败路径天然成立——所有
+		// 写出都发生在成功流式/非流式分支内），降级头可安全补发；无规则/备胎无容量 → fb2 为空，
+		// 维持原样透传，与无降级链行为一致。
+		//
+		// 单账号渠道（2026-12-30 修订，owner 令）：原先整体豁免（透传是惩罚豁免不变量的
+		// 设计约束）。现在 serveRotation 对单账号渠道的 ErrSoftRate 交回这里（其余错误仍
+		// 在 serveRotation 内直接透传，到不了本分支），按降级链重入备胎：单账号 429 = 唯一
+		// 账号对读模型窗口饱和，轮换无意义，换模型是唯一出路。豁免不变量不动：不冷却、
+		// 不罚号；无链时行为与修订前完全一致。
+		if fbAttempt == 0 && fallbackWorthy(res.lastKind) {
 			// 请求内重入只跨渠道（skipSameChannel=true）：同渠道兄弟模型走的是同一批
 			// 账号，若本轮 429 其实是账号级限流（traework/qwenwork/qodercn/qodercom
 			// 等渠道把任意 429 都归 ErrSoftRate），再打一遍同一批账号必然二次撞墙；
@@ -1150,7 +1155,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 正是降级链配置的本意（上游配额按模型计，模型 A 冷不代表模型 B 冷）。
 			// 渠道级不可用：账号健康但渠道整体不可用 ⇒ 必须强制找备胎（force=true）；
 			// 其余错误按容量判定（force=false，保持原语义）。
-			fbForce := res.lastKind == provider.ErrChannelUnavailable
+			//
+			// 单账号 ErrSoftRate 也必须 force：单账号 429 不冷却（惩罚豁免不变量），
+			// modelHasCapacity 仍报 true，不 force 会在探针早退处直接返回「走原路由」，
+			// 降级链永远不触发（devops/wb2api-intl 2026-12-30 实录）。
+			fbForce := res.lastKind == provider.ErrChannelUnavailable || rt.SingleAccount
 			if fb2, _ := h.pickModelFallback(rt, model, true, fbForce); fb2 != "" {
 				if rt2, m2, err2 := h.runtimeForModel(fb2); err2 == nil {
 					nb, err3 := rewriteModel(body, m2)
@@ -1379,6 +1388,13 @@ rotationLoop:
 			// 单账号渠道：任何账号级惩罚都等于整条渠道下线，故一律原文透传、不罚账号。
 			// 尤其在 429（唯一需要的背压）上：冷却后后续请求会在挑号阶段被挡成
 			// no_healthy_account，反而不如透传 429 让客户端按 Retry-After 自行重试。
+			//
+			// ⚠️ 2026-12-30 修订（owner 令）：ErrSoftRate 不再直接透传，改为交回调用方
+			// 按降级链换备胎。原设计前提「客户端按 Retry-After 等到重置点」不成立——
+			// 实录 wb2api-intl 的 deepseek-v4.1-flash 每日窗口冷却 20h，pi 对 429 持续
+			// 重试，备胎链（devops → codearts/wb2api）形同虚设。语义：模型配了降级链
+			// → 本请求重入备胎（X-Model-Fallback 标注，冷却豁免不变量不动）；无链/
+			// 链内无容量 → 调用方走原有透传出口（Retry-After 照旧补），行为与修订前一致。
 			if rt.SingleAccount {
 				// 402（权益不足）例外：账号本身健康，同号其他模型照常可用，只冷却「账号×该模型」
 				// ——下一次请求挑号阶段即「模型全冷」，自动触发降级链顶替；本次仍原文透传。
@@ -1389,8 +1405,13 @@ rotationLoop:
 				}
 				// 日志点明错误性质与上游原文：旧文案（「不罚账号」）会让用户看到 403 时
 				// 误以为「工具把这个错误当成了请求级问题」，掩盖了真实原因（issue #117）。
-				log.Printf("upstream error platform=%s uid=%s status=%d kind=%s body=%s（单账号渠道无号可轮换，故原样透传、不冷却）",
+				log.Printf("upstream error platform=%s uid=%s status=%d kind=%s body=%s（单账号渠道无号可轮换，不冷却）",
 					rt.Kind, acct.UID, status, kind, truncateBody(respBody))
+				if kind == provider.ErrSoftRate {
+					// 交降级链：与 ErrEndpointRejected 同构，此刻未写过任何字节，
+					// 调用方可安全补发降级头重入；重入失败仍回这里给的原文透传。
+					return rotationResult{done: false, lastKind: kind, lastStatus: status, lastBody: respBody}
+				}
 				transparentError(w, status, respBody)
 				return
 			}

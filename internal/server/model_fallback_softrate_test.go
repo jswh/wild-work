@@ -4,7 +4,10 @@
 //	        原样透传 429，客户端在饱和时段的**第一个**请求必然失败，第二个请求
 //	        才由入口降级链顶上（2026-10-17 app.log 20:46:00 / 20:46:01 实录）。
 //	修复后：ErrSoftRate 同样触发请求内降级——客户端全程 200，X-Model-Fallback
-//	        头 + 响应 model 字段标注实际备胎；仅重入一次；单账号渠道仍豁免。
+//	        头 + 响应 model 字段标注实际备胎；仅重入一次。
+//	2026-12-30 修订（owner 令）：单账号渠道不再豁免——单账号 429 = 唯一账号对读
+//	        模型窗口饱和（如 wb2api-intl deepseek 每日窗口 20h），轮换无意义，配了
+//	        降级链就请求内重入备胎；不冷却/不罚号不变量不动；无链仍原文透传。
 //	不改：内容类/请求类/5xx 等错误不换模型（换模型必然复现，只白烧备胎额度）。
 package server
 
@@ -150,23 +153,60 @@ func TestSoftRateBackupAlsoBusyTransparentOnce(t *testing.T) {
 	}
 }
 
-// TestSoftRateSingleAccountChannelExempted：单账号渠道（oczen 形态）仍豁免请求内
-// 重入——软限流在 SingleAccount 分支本就不罚账号，直接原文透传；降级由下一请求的
-// 入口链承担（惩罚豁免不变量，补丁 0024 不改变该约束）。
-func TestSoftRateSingleAccountChannelExempted(t *testing.T) {
+// TestSoftRateSingleAccountChannelFallback：单账号渠道 429 + 配了降级链 → 请求内
+// 重入备胎（2026-12-30 修订，owner 令）。原豁免设计前提「客户端按 Retry-After 等到
+// 重置点」不成立：wb2api-intl deepseek 窗口冷却 20h，pi 对 429 持续重试，备胎链
+// 形同虚设。单账号仍不冷却、不罚号（惩罚豁免不变量）。
+func TestSoftRateSingleAccountChannelFallback(t *testing.T) {
 	upA := &softRateUpstream{}
 	upB := &fbUpstream{}
-	h, _, _ := newFbHandler(t, upA, upB, []config.ModelFallbackRule{
+	h, pa, pb := newFbHandler(t, upA, upB, []config.ModelFallbackRule{
 		{From: "oczen/big-pickle", To: []string{"workbuddy/glm-free"}},
 	})
 	h.cfg.Runtimes[provider.Oczen].SingleAccount = true
+	pa.Add(&auth.Auth{UID: "main-2"})
+
+	rec := callModel(h, "oczen/big-pickle")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("单账号渠道配了降级链应请求内重入备胎返回 200，实际 %d：%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("X-Model-Fallback"); !strings.Contains(got, "workbuddy/glm-free") {
+		t.Errorf("应标注备胎 X-Model-Fallback，实际 %q", got)
+	}
+	if upA.calls != 1 || upB.calls != 1 {
+		t.Errorf("单账号无号可轮换：A=1（主腿 429）B=1（备胎顶上），实际 A=%d B=%d", upA.calls, upB.calls)
+	}
+	for _, s := range pa.List() {
+		if s.Cooling || len(s.ModelCooling) != 0 {
+			t.Errorf("单账号 429 不冷却（惩罚豁免不变量），账号 %s 被罚：%v / %v", s.UID, s.Cooling, s.ModelCooling)
+		}
+	}
+	if pb == nil {
+		t.Fatal("备胎池缺失")
+	}
+}
+
+// TestSoftRateSingleAccountNoChainTransparent：单账号渠道未配降级链（或链内无容量）
+// → 维持原样透传 429 + Retry-After，与修订前行为一致。
+func TestSoftRateSingleAccountNoChainTransparent(t *testing.T) {
+	upA := &softRateUpstream{}
+	upB := &fbUpstream{}
+	// 规则 from 是另一个模型：对本模型相当于无链。
+	h, pa, _ := newFbHandler(t, upA, upB, []config.ModelFallbackRule{
+		{From: "oczen/other-model", To: []string{"workbuddy/glm-free"}},
+	})
+	h.cfg.Runtimes[provider.Oczen].SingleAccount = true
+	pa.Add(&auth.Auth{UID: "main-2"})
 
 	rec := callModel(h, "oczen/big-pickle")
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), `"code":14003`) {
-		t.Fatalf("单账号渠道应原样透传 429/14003，实际 %d：%s", rec.Code, rec.Body.String())
+		t.Fatalf("无链单账号应原样透传 429/14003，实际 %d：%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Error("透传 429 应带 Retry-After")
 	}
 	if upB.calls != 0 {
-		t.Errorf("单账号渠道不应请求内重入，备胎上游被调 %d 次", upB.calls)
+		t.Errorf("无链不应重入，备胎上游被调 %d 次", upB.calls)
 	}
 }
 
