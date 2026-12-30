@@ -22,9 +22,7 @@ import (
 	"wild-work/internal/loopguard"
 	"wild-work/internal/pool"
 	"wild-work/internal/provider"
-	"wild-work/internal/devtoken"
 	"wild-work/internal/upstream"
-	"wild-work/internal/workbuddyai"
 	// 别名 statsEngine：与运行统计引擎包名一致（本包无同名局部变量，别名仅为与 app 包对齐可读）
 	statsEngine "wild-work/internal/stats"
 )
@@ -166,6 +164,18 @@ type Handler struct {
 
 	repairMu      sync.RWMutex // 保护 repairPairing（面板可运行时修改）
 	repairPairing bool         // 悬空 tool_call 修补开关（cfg.RepairToolPairing 初始，热更新经 SetRepairToolPairing）
+
+	// reissueMu 保护 reissueCool：同一账号 401 后的「刷新+重试」按 1/2/4… 分钟退避
+	// （上限 30 分钟，magpie 的 retryWait 同口径），避免上游持续 401 时每个请求都
+	// 花一次 refresh token。
+	reissueMu   sync.Mutex
+	reissueCool map[string]reissueHold
+}
+
+// reissueHold 是一个账号 401 续期失败后的退避状态。
+type reissueHold struct {
+	until time.Time
+	fails int
 }
 
 // SetRepairToolPairing 热更新「悬空 tool_call 修补」开关（面板保存后由 app 层回调）。
@@ -298,10 +308,6 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("POST /v1/audio/transcriptions", h.withAuth(h.audioTranscriptions))
 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
-	h.mux.HandleFunc("PUT /settings/device-token", h.withAuth(h.setDeviceToken))
-	h.mux.HandleFunc("PUT /settings/device-token/accounts/{uid}", h.withAuth(h.setDeviceTokenForAccount))
-	h.mux.HandleFunc("GET /api/device/token", h.withAuth(h.deviceTokenStatus))
-	h.mux.HandleFunc("PUT /api/device/token", h.withAuth(h.deviceToken))
 	h.mux.HandleFunc("GET /healthz", h.healthz)
 	if cfg.WebUI != nil {
 		// no-cache 强制浏览器每次 revalidate：embed 资源随二进制更新，若不加，
@@ -490,204 +496,6 @@ func (h *Handler) currentAPIKey() string {
 func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
-}
-
-// setDeviceToken 全局端点：把 token 推进所有 workbuddyai 账号的 Extra["device_token"] 并落盘。
-// body: {"token": "...", "ttl_seconds": 600}（ttl_seconds 可选，默认 600）。
-func (h *Handler) setDeviceToken(w http.ResponseWriter, r *http.Request) {
-	h.setDeviceTokenForAccounts(w, r, "")
-}
-
-// setDeviceTokenForAccount 单账号端点：把 token 推进指定 uid 的账号 Extra["device_token"] 并落盘。
-func (h *Handler) setDeviceTokenForAccount(w http.ResponseWriter, r *http.Request) {
-	h.setDeviceTokenForAccounts(w, r, r.PathValue("uid"))
-}
-
-// setDeviceTokenForAccounts 旧全局/单账号端点的统一实现。渠道级改造（owner 12-30 令）
-// 后不再逐账号写 Extra：无论 uid 是否指定，token 都写 workbuddyai 渠道级 DevToken 存储
-// （一条真机 token 全渠道共用），旧调用方（hub 同步工具等）契约不变。
-func (h *Handler) setDeviceTokenForAccounts(w http.ResponseWriter, r *http.Request, uid string) {
-	var body struct {
-		Token      string `json:"token"`
-		TTLSeconds int    `json:"ttl_seconds"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	token := strings.TrimSpace(body.Token)
-	if token == "" {
-		http.Error(w, "token required", http.StatusBadRequest)
-		return
-	}
-	rt := h.getRuntime(provider.WorkBuddyAI)
-	if rt == nil {
-		http.Error(w, "workbuddyai runtime not available", http.StatusServiceUnavailable)
-		return
-	}
-	st := channelDevStore(rt)
-	if st == nil {
-		http.Error(w, "workbuddyai upstream has no device token store wired", http.StatusServiceUnavailable)
-		return
-	}
-	ttl := body.TTLSeconds
-	if ttl <= 0 {
-		ttl = 600
-	}
-	if ttl > 3600 {
-		ttl = 3600 // 设备令牌本就分钟级有效期，超长说明调用方口径错了
-	}
-	expiresAt := time.Now().Add(time.Duration(ttl) * time.Second).Unix()
-	if err := st.Set(token, expiresAt); err != nil {
-		log.Printf("device_token save failed err=%v", err)
-		http.Error(w, "save failed: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	log.Printf("device_token set platform=workbuddyai ttl=%d expires_at=%d", ttl, expiresAt)
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"channel":    "workbuddyai",
-		"updated":    "channel",
-		"ttl":        ttl,
-		"expires_at": expiresAt,
-	})
-}
-
-// deviceChannelKind 把 device 端点的 channel 查询参映射到渠道 kind（只允许这两个内建渠道）。
-func deviceChannelKind(s string) (provider.Kind, bool) {
-	switch s {
-	case provider.WorkBuddy.String():
-		return provider.WorkBuddy, true
-	case provider.WorkBuddyAI.String():
-		return provider.WorkBuddyAI, true
-	}
-	return "", false
-}
-
-// channelDevStore 取该渠道 upstream 客户端上的渠道级设备令牌存储。
-// 客户端未接线（类型不符/DevToken nil）⇒ nil。
-func channelDevStore(rt *Runtime) *devtoken.Store {
-	if rt == nil {
-		return nil
-	}
-	switch c := rt.Upstream.(type) {
-	case *upstream.Client:
-		return c.DevToken
-	case *workbuddyai.Client:
-		return c.DevToken
-	}
-	return nil
-}
-
-// maxDeviceTokenBytes 是 D3 的 token 体积上限（128KiB）。
-const maxDeviceTokenBytes = 131072
-
-// validateDeviceToken 实现 D3：单行可见 ASCII(0x21..0x7E) + ≤128KiB；v3: 前缀不参与判定
-// （只记日志，非 v3: 也照收——形态由字符+长度决定）。
-func validateDeviceToken(tok string) error {
-	if tok == "" {
-		return fmt.Errorf("token required")
-	}
-	if len(tok) > maxDeviceTokenBytes {
-		return fmt.Errorf("token too long: %d bytes (max %d)", len(tok), maxDeviceTokenBytes)
-	}
-	for i := 0; i < len(tok); i++ {
-		if b := tok[i]; b < 0x21 || b > 0x7E {
-			return fmt.Errorf("token contains non-visible byte 0x%02x at offset %d (must be single-line visible ASCII)", b, i)
-		}
-	}
-	return nil
-}
-
-// deviceToken PUT /api/device/token：推送渠道级设备令牌（owner 12-30 令，渠道级）。
-// body: {"channel": "workbuddy|workbuddyai", "token": "...", "ttl_seconds": 600}。
-// token 是设备级凭证（一条真机 token 全渠道账号共用），校验 D3（单行可见 ASCII
-// + ≤128KiB）后写该渠道 upstream 客户端的 DevToken 存储（落盘 data/device-token-<channel>.json，
-// 热生效不用重启）。ttl 默认 600、上限 3600。
-// 旧 /settings/device-token 端点也改写同一存储（作用于 workbuddyai），调用方无感。
-func (h *Handler) deviceToken(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Channel    string `json:"channel"`
-		UID        string `json:"uid,omitempty"` // 兼容旧客户端字段；渠道级忽略
-		Token      string `json:"token"`
-		TTLSeconds int    `json:"ttl_seconds"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	channel := strings.TrimSpace(body.Channel)
-	kind, ok := deviceChannelKind(channel)
-	if !ok {
-		http.Error(w, "invalid channel: "+channel, http.StatusBadRequest)
-		return
-	}
-	if err := validateDeviceToken(body.Token); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	rt := h.getRuntime(kind)
-	if rt == nil {
-		http.Error(w, channel+" runtime not available", http.StatusServiceUnavailable)
-		return
-	}
-	st := channelDevStore(rt)
-	if st == nil {
-		http.Error(w, channel+" upstream has no device token store wired", http.StatusServiceUnavailable)
-		return
-	}
-	ttl := body.TTLSeconds
-	if ttl <= 0 {
-		ttl = 600
-	}
-	if ttl > 3600 {
-		ttl = 3600 // 设备令牌本就分钟级有效期，超长说明调用方口径错了
-	}
-	expiresAt := time.Now().Add(time.Duration(ttl) * time.Second).Unix()
-	if err := st.Set(body.Token, expiresAt); err != nil {
-		log.Printf("device token save failed platform=%s err=%v", channel, err)
-		http.Error(w, "save failed: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	// 零 token 落日志：只记前缀是否存在与长度，绝不打印明文。
-	log.Printf("device token set platform=%s ttl=%d v3=%t token_len=%d",
-		channel, ttl, strings.HasPrefix(body.Token, "v3:"), len(body.Token))
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"channel":    channel,
-		"ttl":        ttl,
-		"expires_at": expiresAt,
-	})
-}
-
-// deviceTokenStatus GET /api/device/token?channel=workbuddy：渠道级令牌状态。
-// 返回 {"channel": ..., "token_expires_at": N}（无 token/已过期 ⇒ 0）。
-// 客户端据此决定是否续签重推（剩余 < 120s 即续签）。
-func (h *Handler) deviceTokenStatus(w http.ResponseWriter, r *http.Request) {
-	channel := strings.TrimSpace(r.URL.Query().Get("channel"))
-	kind, ok := deviceChannelKind(channel)
-	if !ok {
-		http.Error(w, "invalid channel: "+channel, http.StatusBadRequest)
-		return
-	}
-	rt := h.getRuntime(kind)
-	if rt == nil {
-		http.Error(w, channel+" runtime not available", http.StatusServiceUnavailable)
-		return
-	}
-	st := channelDevStore(rt)
-	var exp int64
-	if st != nil {
-		exp = st.ExpiresAt()
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"channel":          channel,
-		"token_expires_at": exp,
-	})
 }
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
@@ -969,11 +777,20 @@ func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
 		// 过期先 refresh + 落盘。否则冷启动时 qodercn/qodercom 等无静态兑底渠道
 		// 拿过期 token 拉 FetchModels → 401 → 静默失败 → 负缓存 5min，
 		// 费率面板整组消失，最坏要等 30min ticker 才补拉（不变量 19）。
-		if acct.NeedsRefresh(10 * time.Minute) {
-			if err := rt.Upstream.RefreshToken(acct); err != nil {
+		if provider.NeedsRenewal(acct, rt.Upstream, 10*time.Minute) {
+			if err := provider.RefreshOnce(acct, func() error {
+				if !provider.NeedsRenewal(acct, rt.Upstream, 10*time.Minute) {
+					return nil
+				}
+				if rerr := rt.Upstream.RefreshToken(acct); rerr != nil {
+					return rerr
+				}
+				if serr := acct.SaveAtomic(); serr != nil {
+					log.Printf("models fetch token save failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, serr)
+				}
+				return nil
+			}); err != nil {
 				log.Printf("models fetch token refresh failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, err)
-			} else if serr := acct.SaveAtomic(); serr != nil {
-				log.Printf("models fetch token save failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, serr)
 			}
 		}
 		got, err := rt.Upstream.FetchModels(acct)
@@ -1027,6 +844,135 @@ func applyModelFilter(filter func([]provider.ModelInfo) []provider.ModelInfo, mo
 		return models
 	}
 	return filter(models)
+}
+
+// chatStreamHeaderer 让 WorkBuddy 上游把 401 的 WWW-Authenticate 一并带出来。
+// 其他渠道不实现，走 ChatStream + 空 header。
+type chatStreamHeaderer interface {
+	ChatStreamAuth(*auth.Auth, []byte) (io.ReadCloser, int, []byte, http.Header, error)
+}
+
+func chatStreamWithHeader(up provider.Upstream, acct *auth.Auth, body []byte) (io.ReadCloser, int, []byte, http.Header, error) {
+	if h, ok := up.(chatStreamHeaderer); ok {
+		return h.ChatStreamAuth(acct, body)
+	}
+	rc, status, respBody, err := up.ChatStream(acct, body)
+	return rc, status, respBody, nil, err
+}
+
+// chatStreamWithReissue 在聊天 401 时先续期一次再重试，避免把
+// APISIX/网关的裸 401 直接当成 refresh token 已吊销。
+//
+// 与 magpie 0.2.92 一致：401 只是「这次请求被拒」，先续期；只有续期端点
+// 明确回 invalid_grant / revoked / Offline user session not found 才判
+// 登录态死亡并交给外层标记。续期成功但新 token 仍 401，说明不是本地 token
+// 过期（更像账号级风控），返回 502 软失败，账号保留。
+func (h *Handler) chatStreamWithReissue(rt *Runtime, acct *auth.Auth, body []byte) (io.ReadCloser, int, []byte, error) {
+	rc, status, respBody, hdr, err := chatStreamWithHeader(rt.Upstream, acct, body)
+	if err != nil || status != http.StatusUnauthorized || rt.Kind != provider.WorkBuddy {
+		return rc, status, respBody, err
+	}
+	key := string(rt.Kind) + "/" + acct.UID
+	challenge := ""
+	if hdr != nil {
+		challenge = hdr.Get("Www-Authenticate")
+	}
+	log.Printf("chat 401 platform=%s uid=%s challenge=%q body=%s",
+		rt.Kind, acct.UID, truncateBody([]byte(challenge)), truncateBody(respBody))
+	if h.reissueBlocked(key) {
+		log.Printf("chat 401 reissue cooling platform=%s uid=%s（不重复花 refresh token）", rt.Kind, acct.UID)
+		return nil, http.StatusBadGateway, []byte("WorkBuddy 会话刚被拒绝，账号已保留，请稍后重试"), nil
+	}
+	log.Printf("chat 401, refreshing before session-dead platform=%s uid=%s", rt.Kind, acct.UID)
+	rerr := provider.RefreshOnce(acct, func() error {
+		if rerr := rt.Upstream.RefreshToken(acct); rerr != nil {
+			return rerr
+		}
+		if serr := acct.SaveAtomic(); serr != nil {
+			log.Printf("chat 401 refresh save failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, serr)
+		}
+		return nil
+	})
+	if rerr != nil {
+		log.Printf("chat 401 refresh failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, rerr)
+		var ue *provider.Error
+		if errors.As(rerr, &ue) && ue.Kind == provider.ErrSessionDead {
+			h.reissueOK(key)
+			// 原始 401 可能是 HTML（Classify 不再按「401 一律判死」），
+			// 这里落一条带吊销原因的 JSON，让外层 MarkSessionDead 有据可依。
+			return nil, http.StatusUnauthorized, sessionDeadBody(rerr), nil
+		}
+		h.reissueFailed(key)
+		return nil, http.StatusBadGateway, []byte("WorkBuddy 续期暂时失败，账号已保留，请稍后重试"), nil
+	}
+	log.Printf("chat 401 refreshed, retrying once platform=%s uid=%s", rt.Kind, acct.UID)
+	rc, status, respBody, hdr, err = chatStreamWithHeader(rt.Upstream, acct, body)
+	if err == nil && status == http.StatusUnauthorized {
+		again := ""
+		if hdr != nil {
+			again = hdr.Get("Www-Authenticate")
+		}
+		h.reissueFailed(key)
+		log.Printf("chat 401 after refresh platform=%s uid=%s challenge=%q（不标记 session dead）",
+			rt.Kind, acct.UID, truncateBody([]byte(again)))
+		return nil, http.StatusBadGateway, []byte("WorkBuddy 拒绝了刚续期的 token，账号已保留，请稍后重试"), nil
+	}
+	if err == nil && status < http.StatusBadRequest {
+		h.reissueOK(key)
+	}
+	return rc, status, respBody, err
+}
+
+// sessionDeadBody 把续期端点的终态错误落成一条可被 Classify 识别的 401。
+func sessionDeadBody(err error) []byte {
+	msg := "WorkBuddy 登录态已失效，请重新登录"
+	if err != nil && err.Error() != "" {
+		msg += "：" + err.Error()
+	}
+	b, _ := json.Marshal(map[string]any{
+		"error": map[string]any{"message": msg, "type": "authentication_error", "code": 12153},
+	})
+	return b
+}
+
+func (h *Handler) reissueBlocked(key string) bool {
+	h.reissueMu.Lock()
+	defer h.reissueMu.Unlock()
+	hold, ok := h.reissueCool[key]
+	return ok && time.Now().Before(hold.until)
+}
+
+// reissueFailed 记一次续期失败并按 1/2/4… 分钟退避（上限 30 分钟）。
+func (h *Handler) reissueFailed(key string) {
+	h.reissueMu.Lock()
+	defer h.reissueMu.Unlock()
+	if h.reissueCool == nil {
+		h.reissueCool = map[string]reissueHold{}
+	}
+	hold := h.reissueCool[key]
+	hold.fails++
+	n := hold.fails
+	if n > 6 {
+		n = 6
+	}
+	wait := time.Minute << (n - 1)
+	if wait > 30*time.Minute {
+		wait = 30 * time.Minute
+	}
+	hold.until = time.Now().Add(wait)
+	h.reissueCool[key] = hold
+	// 顺手清理已过期的条目，避免 map 随账号数量无限增长。
+	for k, v := range h.reissueCool {
+		if time.Now().After(v.until) {
+			delete(h.reissueCool, k)
+		}
+	}
+}
+
+func (h *Handler) reissueOK(key string) {
+	h.reissueMu.Lock()
+	delete(h.reissueCool, key)
+	h.reissueMu.Unlock()
 }
 
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -1334,13 +1280,15 @@ rotationLoop:
 			}
 		}
 		tried[acct.UID] = true
-		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
+		// 续期窗口由渠道决定：默认 RefreshSkew（10 分钟）；长寿命 sign-in（workbuddy）
+		// 通过 provider.RefreshLeadProvider 声明 10 天，见 internal/upstream/renewal.go。
+		if provider.NeedsRenewal(acct, rt.Upstream, h.cfg.RefreshSkew) {
 			log.Printf("refresh start platform=%s uid=%s reason=request", rt.Kind, acct.UID)
 			// 单飞 + 内层重检：同一账号的并发请求只放一次刷新出去。这一步最关键 ——
 			// refresh_token 是单会话的，并发刷新必然一方拿到 refresh_conflict，而失败方
 			// 会被下面这个分支推进冷却（默认 10 分钟），表现为「一并发就 503」。
 			if err := provider.RefreshOnce(acct, func() error {
-				if !acct.NeedsRefresh(h.cfg.RefreshSkew) {
+				if !provider.NeedsRenewal(acct, rt.Upstream, h.cfg.RefreshSkew) {
 					return nil // 已被并发的另一次刷新刷过
 				}
 				if rerr := rt.Upstream.RefreshToken(acct); rerr != nil {
@@ -1374,7 +1322,7 @@ rotationLoop:
 			}
 			log.Printf("refresh success platform=%s uid=%s expires_at=%d", rt.Kind, acct.UID, acct.ExpiresAt)
 		}
-		rc, status, respBody, terr := rt.Upstream.ChatStream(acct, body)
+		rc, status, respBody, terr := h.chatStreamWithReissue(rt, acct, body)
 		if terr != nil {
 			lastErr = terr
 			h.stickyClear(rt)

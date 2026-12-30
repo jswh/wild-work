@@ -39,7 +39,6 @@ import (
 	"wild-work/internal/custom"
 	"wild-work/internal/deepai"
 	"wild-work/internal/devdump"
-	"wild-work/internal/devtoken"
 	"wild-work/internal/doubao"
 	"wild-work/internal/gateway"
 	"wild-work/internal/gemini"
@@ -443,10 +442,6 @@ func main() {
 
 	wbUp := upstream.New()
 	wbUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
-	wbUp.DeviceTokenGateDisabled = cfg.Upstream.DisableCNDeviceTokenGate
-	// 渠道级设备令牌（一条真机 token 全渠道共用，owner 12-30 令）：落盘 data/ 下，
-	// 重启不丢（客户端续推前旧 token 仍可用到自然过期）。
-	wbUp.DevToken = devtoken.NewStore(filepath.Join(stateDir, "device-token-workbuddy.json"))
 	trUp := traework.New()
 	trUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
 	// TraeCode（代码版）：与 TraeWork 同一上游、共用账号，仅 function 不同（solo_agent）。
@@ -470,7 +465,6 @@ func main() {
 	qdUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
 	wbaUp := workbuddyai.New()
 	wbaUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
-	wbaUp.DevToken = devtoken.NewStore(filepath.Join(stateDir, "device-token-workbuddyai.json"))
 	qwUp := qwenwork.New()
 	qwUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
 	qcnUp := qodercn.New()

@@ -61,7 +61,6 @@ func TestCatalogFallsBackToV3On404(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	c := NewWithBase(srv.URL)
-	c.DevToken = testTokenStore()
 
 	models, err := c.FetchModels(testAuth())
 	if err != nil {
@@ -109,7 +108,6 @@ func TestCatalogDoesNotSwitchOnAuthError(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	c := NewWithBase(srv.URL)
-	c.DevToken = testTokenStore()
 	if _, err := c.FetchModels(testAuth()); err == nil {
 		t.Fatal("401 应上抛")
 	}
@@ -132,7 +130,6 @@ func TestCatalogV3Promotions(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	c := NewWithBase(srv.URL)
-	c.DevToken = testTokenStore()
 	prices, err := c.FetchModelPricing(testAuth())
 	if err != nil {
 		t.Fatalf("FetchModelPricing: %v", err)

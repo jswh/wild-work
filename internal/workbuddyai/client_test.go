@@ -1,7 +1,6 @@
 package workbuddyai
 
 import (
-	"errors"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,7 +8,6 @@ import (
 	"testing"
 
 	"wild-work/internal/auth"
-	"wild-work/internal/provider"
 )
 
 var gotCh = make(chan string, 8)
@@ -293,10 +291,9 @@ func TestStaticModelsSane(t *testing.T) {
 // TestChatHeadersRequiresDeviceToken 缺少 device_token 时 chatStreamOnce 返回
 // ErrChannelUnavailable（渠道级可降级错误，走降级链换备胎，不 502 透传）；
 // 有 token 时注入头且无错误（owner 12-28 批准，task #wild-work:#31）。
-// TestChatStreamOnceInjectsChannelToken 有渠道级 token 时注入 X-Device-Token 头；
-// 缺 token 时 chatStreamOnce 返回 ErrChannelUnavailable（渠道级可降级错误，走降级链
-// 换备胎，不 502 透传）（owner 12-28 批准 #31；渠道级改造 owner 12-30 令）。
-func TestChatStreamOnceInjectsChannelToken(t *testing.T) {
+// TestChatStreamOnceNoDeviceHeader 国际版 chat 不带 X-Device-Token（上游 R184 路线：
+// 官方国际版客户端不发该头，gw 也不注入）。
+func TestChatStreamOnceNoDeviceHeader(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotCh <- r.Header.Get("X-Device-Token")
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -305,8 +302,7 @@ func TestChatStreamOnceInjectsChannelToken(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// 有 token：注入头且无错误。
-	c := &Client{Base: srv.URL, HTTP: srv.Client(), DevToken: testTokenStore()}
+	c := &Client{Base: srv.URL, HTTP: srv.Client()}
 	rc, status, _, err := c.chatStreamOnce(&auth.Auth{UID: "u1", AccessToken: "tok"}, []byte("{}"), "c1", "t1")
 	if err != nil || status != 200 {
 		t.Fatalf("chatStreamOnce: status=%d err=%v", status, err)
@@ -314,18 +310,7 @@ func TestChatStreamOnceInjectsChannelToken(t *testing.T) {
 	if rc != nil {
 		rc.Close()
 	}
-	if v := <-gotCh; v != "v3:abc" {
-		t.Fatalf("X-Device-Token = %q, want v3:abc", v)
-	}
-
-	// 无 token：返回 ErrChannelUnavailable（渠道级可降级）。
-	c2 := &Client{Base: srv.URL, HTTP: srv.Client()}
-	_, _, _, err = c2.chatStreamOnce(&auth.Auth{UID: "u1", AccessToken: "tok"}, []byte("{}"), "c1", "t1")
-	if err == nil {
-		t.Fatalf("expected error when device_token missing")
-	}
-	var pe *provider.Error
-	if !errors.As(err, &pe) || pe.Kind != provider.ErrChannelUnavailable {
-		t.Fatalf("expected ErrChannelUnavailable, got %v", err)
+	if v := <-gotCh; v != "" {
+		t.Fatalf("Intl chat must not carry X-Device-Token; got %q", v)
 	}
 }

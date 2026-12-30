@@ -40,11 +40,11 @@ type Client struct {
 func New() *Client {
 	tr := newTransport()
 	return &Client{
-		HTTP:       &http.Client{Timeout: 120 * time.Second, Transport: tr},
-		StreamHTTP: &http.Client{Transport: tr},
+		HTTP:        &http.Client{Timeout: 120 * time.Second, Transport: tr},
+		StreamHTTP:  &http.Client{Transport: tr},
 		IdleTimeout: DefaultIdleTimeout,
-		Base:       defaultBaseURL,
-		knownIDs:   map[string]string{},
+		Base:        defaultBaseURL,
+		knownIDs:    map[string]string{},
 	}
 }
 

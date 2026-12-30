@@ -98,7 +98,6 @@ func TestChatStreamRetries5xx(t *testing.T) {
 	})
 	defer srv.Close()
 	c := NewWithBase(srv.URL)
-	c.DevToken = testTokenStore()
 	rc, status, _, err := c.ChatStream(testAuth(), []byte(`{"model":"hy3","messages":[]}`))
 	if err != nil {
 		t.Fatalf("err = %v", err)
@@ -122,7 +121,6 @@ func TestChatStreamNoRetry4xx(t *testing.T) {
 			_, _ = w.Write([]byte(fmt.Sprintf(`{"code":%d,"msg":"nope"}`, code)))
 		})
 		c := NewWithBase(srv.URL)
-	c.DevToken = testTokenStore()
 		_, status, _, err := c.ChatStream(testAuth(), []byte(`{"model":"hy3","messages":[]}`))
 		if err != nil {
 			t.Fatalf("code=%d err=%v", code, err)
@@ -147,7 +145,6 @@ func TestChatStreamGivesUpAfterMax(t *testing.T) {
 	})
 	defer srv.Close()
 	c := NewWithBase(srv.URL)
-	c.DevToken = testTokenStore()
 	_, status, body, err := c.ChatStream(testAuth(), []byte(`{"model":"hy3","messages":[]}`))
 	if err != nil {
 		t.Fatalf("err = %v", err)

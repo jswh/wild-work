@@ -152,11 +152,6 @@ type Config struct {
 
 	Upstream struct {
 		TimeoutSeconds int `json:"timeout_seconds"` // 默认 120
-		// DisableCNDeviceTokenGate 关闭国内版（workbuddy）chat 的设备令牌闸门。
-		// 默认开（缺/过期 token 拒发，返回渠道级可降级错误）；关 = 恢复无闸门旧
-		// 行为（无 token 也照发，有 token 仍然带上）。用于闸门本身出问题时的急停，
-		// 也允许 WILDWORK_CN_DEVICE_TOKEN_GATE=off 环境变量同义覆盖。
-		DisableCNDeviceTokenGate bool `json:"disable_cn_device_token_gate,omitempty"`
 	} `json:"upstream"`
 
 	// Server 入站 HTTP 服务参数。
@@ -527,9 +522,6 @@ func applyEnv(c *Config) {
 		if n, err := strconv.Atoi(v); err == nil {
 			c.Upstream.TimeoutSeconds = n
 		}
-	}
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("WILDWORK_CN_DEVICE_TOKEN_GATE")), "off") {
-		c.Upstream.DisableCNDeviceTokenGate = true
 	}
 	if v := os.Getenv("WILDWORK_DEFAULT_CHANNEL"); v != "" {
 		c.Compat.DefaultChannel = v

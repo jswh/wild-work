@@ -33,7 +33,6 @@ import (
 	"wild-work/internal/lingxi"
 	"wild-work/internal/login"
 	logincodearts "wild-work/internal/login_codearts"
-	"wild-work/internal/upstream"
 	"wild-work/internal/login_comate"
 	logindeepai "wild-work/internal/login_deepai"
 	logindoubao "wild-work/internal/login_doubao"
@@ -862,7 +861,6 @@ func init() {
 	loginFlows[provider.WorkBuddy] = &loginFlow{
 		Start: func(c *http.Client, sp string) (string, error) {
 			ep := login.EndpointsForRegion(regionForLogin)
-			ep.DeviceToken = loginDeviceTokenCN
 			url, err := login.Start(c, sp, ep)
 			if err != nil {
 				return "", err
@@ -873,9 +871,7 @@ func init() {
 			return url, nil
 		},
 		Poll: func(c *http.Client, sp string) (func(*App) error, bool, error) {
-			ep := login.EndpointsForRegion(regionForLogin)
-			ep.DeviceToken = loginDeviceTokenCN
-			r, err := login.Poll(c, sp, ep)
+			r, err := login.Poll(c, sp, login.EndpointsForRegion(regionForLogin))
 			if err != nil {
 				if errors.Is(err, login.ErrPending) {
 					return nil, true, nil
@@ -1066,27 +1062,6 @@ func wrapPoll[R any](
 // 由 App 在发起登录前写入，避免把 region 塞进每张表的函数签名。
 var regionForLogin = "cn"
 
-// loginDeviceTokenCN 重登时随国内版登录请求携带的设备令牌（login.Endpoints.DeviceToken）。
-// 上游风控按「建立会话时的设备」绑定登录态：无 token 会话事后补推不重置校验状态，
-// 必须重登且登录请求自带 token。来源：渠道内现成的有效 token（客户端已为存量 uid 续签）。
-// 与 regionForLogin 同款模式：StartLoginFor 发起前写入。
-var loginDeviceTokenCN string
-
-// cnLoginDeviceToken 取国内版渠道当前有效的设备令牌（渠道级唯一真源 DevToken）。
-// 找不到返回空串，登录退回无 token 行为。
-func cnLoginDeviceToken(a *App) string {
-	rt := a.runtime(provider.WorkBuddy)
-	if rt == nil {
-		return ""
-	}
-	c, ok := rt.Upstream.(*upstream.Client)
-	if !ok || c == nil || c.DevToken == nil {
-		return ""
-	}
-	tok, _ := c.DevToken.Valid()
-	return tok
-}
-
 // lobsterAICallbackPort LobsterAI 回调端口（0=随机）；由 App 发起登录前写入。
 // 写入点与 regionForLogin 同款（见 loginFlows[provider.LobsterAI] 的 Start）。
 var lobsterAICallbackPort int
@@ -1169,9 +1144,6 @@ func (a *App) StartLoginFor(kind string) (string, error) {
 		return flow.DisplayURL, nil
 	}
 	regionForLogin = a.cfg.Region
-	if !strings.EqualFold(strings.TrimSpace(a.cfg.Region), "global") {
-		loginDeviceTokenCN = cnLoginDeviceToken(a)
-	}
 	a.muLogin.Lock()
 	if a.loginBusy {
 		a.muLogin.Unlock()
@@ -1467,8 +1439,9 @@ func (a *App) firstCheckinRaccoon(uid string) {
 //   - refreshToken 留空：Loomy **没有任何 refresh 端点**，session 约 14 天到期后
 //     只能重新登录（或重新从客户端导入）。留空还能让 scheduler 跳过必然失败的保活。
 //
-// 刻意**不**做登录即签到：internal/loomy 没有签到端点（见 noExplicitCheckin 的说明），
-// 硬加一次请求只会产生一条无意义的失败流水。
+// 登录后立即领一次（每日签到 + 宠物打工奖励）：凭据刚拿到，两步都能当场试；
+// 与 raccoon 同款（firstCheckinRaccoon）——**走调度器**，领到的积分才会进流水账，
+// 失败只记日志，不影响「登录成功」这个主结果。
 func (a *App) completeLoomyLogin(r loginloomy.Result) {
 	uid := strings.TrimSpace(r.UID)
 	if uid == "" {
@@ -1511,7 +1484,7 @@ func (a *App) completeLoomyLogin(r loginloomy.Result) {
 	a.safeGo(func() { a.firstCheckinLoomy(uid) })
 }
 
-// firstCheckinLoomy 新账号首次签到（领宠物打工奖励）+ 积分兜底。
+// firstCheckinLoomy 新账号首次签到（每日签到 + 宠物打工奖励）+ 积分兜底。
 //
 // 与 firstCheckinRaccoon 同形：走调度器的 CheckinAccount，因而领到的积分会经
 // Ledger.RecordCheckinEarn 进流水；随后独立刷一次余额，保证新账号首屏数字正确。
@@ -3598,11 +3571,12 @@ func (a *App) StartCreditAutoRefresh(ctx context.Context, kinds []provider.Kind,
 					if au == nil {
 						continue
 					}
-					// token 临近过期时先刷新（国际版 token 有效期长，通常不触发）。
+					// token 临近过期时先刷新（渠道可声明更宽的提前量，如 workbuddy 长寿命
+					// sign-in 的 10 天；短寿命/国际版仍按 10 分钟，通常不触发）。
 					// 走单飞：本循环与请求路径/保活/费率是并发的，同账号并发刷新会互相作废 refresh_token。
-					if au.NeedsRefresh(10 * time.Minute) {
+					if provider.NeedsRenewal(au, rt.Upstream, 10*time.Minute) {
 						if err := provider.RefreshOnce(au, func() error {
-							if !au.NeedsRefresh(10 * time.Minute) {
+							if !provider.NeedsRenewal(au, rt.Upstream, 10*time.Minute) {
 								return nil // 已被并发的另一次刷新刷过
 							}
 							if rerr := rt.Upstream.RefreshToken(au); rerr != nil {
@@ -6444,9 +6418,9 @@ func (a *App) RefreshPricing() {
 			continue
 		}
 		// 先确保 token 有效。走单飞：与请求路径/credit 循环并发，同账号并发刷新会互相作废 refresh_token。
-		if acct.NeedsRefresh(10 * time.Minute) {
+		if provider.NeedsRenewal(acct, rt.Upstream, 10*time.Minute) {
 			if err := provider.RefreshOnce(acct, func() error {
-				if !acct.NeedsRefresh(10 * time.Minute) {
+				if !provider.NeedsRenewal(acct, rt.Upstream, 10*time.Minute) {
 					return nil // 已被并发的另一次刷新刷过
 				}
 				if rerr := rt.Upstream.RefreshToken(acct); rerr != nil {

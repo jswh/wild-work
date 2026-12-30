@@ -36,7 +36,6 @@ func captureCNChat(t *testing.T, uid, body string) http.Header {
 		HTTP:        srv.Client(),
 		ChatBaseCN:  srv.URL,
 		IdleTimeout: time.Minute,
-		DevToken:    testTokenStore(),
 	}
 	a := &auth.Auth{Kind: "workbuddy", AccessToken: "test-token", UID: uid}
 	rc, status, _, err := c.ChatStream(a, []byte(body))
@@ -144,7 +143,7 @@ func TestConversationFamilyOffOtherEndpoints(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodPost, "https://billing.example/x", nil)
 	BillingHeaders(req, a)
 	refresh, _ := http.NewRequest(http.MethodPost, "https://chat.example/x", nil)
-	RefreshHeaders(refresh, a, "")
+	RefreshHeaders(refresh, a)
 
 	for name, h := range map[string]http.Header{"billing": req.Header, "refresh": refresh.Header} {
 		for _, k := range []string{"X-Conversation-ID", "X-Conversation-Request-ID", "X-Conversation-Message-ID", "X-Root-Request-ID"} {

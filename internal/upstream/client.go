@@ -4,18 +4,20 @@ package upstream
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"wild-work/internal/auth"
-	"wild-work/internal/devtoken"
 	"wild-work/internal/idle"
 	"wild-work/internal/provider"
 	"wild-work/internal/sanitize"
@@ -50,7 +52,16 @@ var hardMarkers = []string{
 	"积分不足", "额度不足", "余额不足", "积分用完", "额度用尽", "没有积分",
 }
 
-var sessionDeadMarkers = []string{"Offline user session not found", "12153"}
+// sessionDeadMarkers 是 WorkBuddy 明确说「sign-in 回不来了」的原文。
+//
+// 12153 单独出现不算：它是「本次刷新失败」的通用码，正文可能是任何后端
+// 服务的答复（magpie 0.2.92 实测）。只有 invalid_grant / revoked /
+// Offline user session not found 这类措辞才是终态。
+var sessionDeadMarkers = []string{
+	"Offline user session not found",
+	"invalid_grant",
+	"invalid_token",
+}
 
 // Classify 按 HTTP 状态码 + body 判定错误类别。
 // 内容拦截 marker（小写子串匹配）。
@@ -66,10 +77,17 @@ func Classify(status int, body string) ErrKind {
 	if status == http.StatusPaymentRequired {
 		return ErrHardCredit
 	}
-	// 401：登录态失效（令牌过期/被吊销）。放在文案标记之前：HTML 形态的 401
-	// Authorization Required（无业务信封）没有可匹配文案，也要归入 SessionDead（#134）。
+	// 401 不是「一律登录失效」：APISIX 对健康 sign-in 的某些路径也回裸 401
+	// （HTML Authorization Required，没有 WWW-Authenticate: invalid_token），
+	// 那是前台/WAF/限流的拒绝，账号仍可续期（magpie 0.2.92 实测）。只有续期
+	// 端点明确说 invalid_grant / revoked / Offline user session not found，
+	// 或正文声明 invalid_token 时，才判 ErrSessionDead。
 	if status == http.StatusUnauthorized {
-		return ErrSessionDead
+		if refreshFailureKind(status, body) == ErrSessionDead ||
+			strings.Contains(strings.ToLower(body), "invalid_token") {
+			return ErrSessionDead
+		}
+		return ErrClient
 	}
 	lower := strings.ToLower(body)
 	for _, m := range sessionDeadMarkers {
@@ -168,21 +186,33 @@ type Client struct {
 	// 「上游中途卡死」）。<=0 表示禁用（测试用）。
 	IdleTimeout time.Duration
 
-	// DeviceTokenGateDisabled 关闭国内版 chat 的设备令牌闸门（急停用）：缺/过期
-	// token 也照发（不带头），有 token 仍带。默认 false = 闸门开。接线见
-	// config.Upstream.DisableCNDeviceTokenGate。
-	DeviceTokenGateDisabled bool
-
-	// DevToken 渠道级设备令牌（一条真机 token 全渠道共用，owner 12-30 令）。
-	// chat 门禁、refresh 都从这里取；由 server 推送端点写入（可落盘）。
-	// nil = 未接线（视为无 token）。
-	DevToken *devtoken.Store
-
 	ChatBaseCN      string
 	BillingBaseCN   string
 	ChatBaseGlobal  string
 	BillingBaseGlob string
+
+	refreshMu sync.Mutex
+	renewed   map[string]renewedToken
+	refused   map[string]refusedToken
 }
+
+// renewedToken 是最近一次成功续期的结果。Key 同时记录旧、新 refresh token，
+// 使并发 401 自愈在 60 秒内不会把刚换发的 token 再花一次。
+type renewedToken struct {
+	access    string
+	refresh   string
+	domain    string
+	expiresAt int64
+	at        time.Time
+}
+
+type refusedToken struct {
+	status int
+	body   string
+	at     time.Time
+}
+
+const renewedKeep = 60 * time.Second
 
 // New 生产默认值。Transport 加固：禁 h2 + Dial 超时/keepalive + TLS 握手超时 + ResponseHeaderTimeout。
 func New() *Client {
@@ -280,27 +310,47 @@ func (c *Client) doJSONWith(client *http.Client, req *http.Request) (json.RawMes
 
 // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
 // 调用方负责 SaveAtomic。全程持 a 锁，防止并发 SaveAtomic 读半更新 token。
+//
+// 与 magpie 0.2.92 对齐的两条保护：
+//   - 最近 60 秒内同一 refresh token 的续期结果直接复用，避免多个 401 自愈
+//     在锁外排队后把刚换发的新 token 再花一次；
+//   - 已被上游明确判定 session_dead 的 refresh token 不再重复消费。日志里
+//     00:38:40 同一秒两次 refresh 都拿 revoked，就是缺少这层抑制。
 func (c *Client) RefreshToken(a *auth.Auth) error {
-	// 闸外取渠道级令牌（锁内取会互锁）。
-	deviceTok, _ := c.channelDeviceToken()
 	a.Lock()
 	defer a.Unlock()
 	oldRefresh := a.RefreshToken
 	log.Printf("workbuddy refresh start uid=%s", a.UID)
-	if strings.TrimSpace(a.RefreshToken) == "" {
+	if strings.TrimSpace(oldRefresh) == "" {
 		err := fmt.Errorf("no refreshToken")
 		log.Printf("workbuddy refresh failed uid=%s err=%v", a.UID, err)
 		return err
 	}
+	if hit, ok := c.renewedToken(oldRefresh); ok {
+		c.applyRenewed(a, hit)
+		log.Printf("workbuddy refresh reused uid=%s age=%s expires_at=%d", a.UID, time.Since(hit.at).Round(time.Second), a.ExpiresAt)
+		return nil
+	}
+	if r, ok := c.refusedToken(oldRefresh); ok {
+		err := &Error{Kind: ErrSessionDead, Status: r.status, Msg: "refresh token already refused: " + r.body}
+		log.Printf("workbuddy refresh skipped uid=%s kind=session_dead reason=already_refused", a.UID)
+		return err
+	}
 	url := c.chatBase(a) + "/v2/plugin/auth/token/refresh"
-	req, err := http.NewRequest(http.MethodPost, url, nil)
+	// 官方插件发的是空 JSON 对象，不是无 body；两者在网关侧的请求形态不同。
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader("{}"))
 	if err != nil {
 		return err
 	}
-	RefreshHeaders(req, a, deviceTok)
+	RefreshHeaders(req, a)
 	data, err := c.doJSON(req)
 	if err != nil {
-		log.Printf("workbuddy refresh failed uid=%s err=%v", a.UID, err)
+		// 续期端点专用判据：只有 invalid_grant / revoked 才是登录失效（见 renewal.go）。
+		err = reclassifyRefreshError(err)
+		if errKindOf(err) == ErrSessionDead {
+			c.rememberRefused(oldRefresh, err)
+		}
+		log.Printf("workbuddy refresh failed uid=%s kind=%v err=%v", a.UID, errKindOf(err), err)
 		return err
 	}
 	var tok struct {
@@ -325,45 +375,111 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 	if tok.ExpiresIn > 0 {
 		a.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
 	}
+	c.rememberRenewed(oldRefresh, a)
 	log.Printf("workbuddy refresh success uid=%s refresh_rotated=%t expires_at=%d", a.UID, a.RefreshToken != oldRefresh, a.ExpiresAt)
 	return nil
 }
 
-// channelDeviceToken 取当前可用的渠道级设备令牌与到期时刻。
-// DevToken 未接线或无可用 token ⇒ ("", 0)。
-func (c *Client) channelDeviceToken() (string, int64) {
-	if c.DevToken == nil {
-		return "", 0
+func (c *Client) applyRenewed(a *auth.Auth, t renewedToken) {
+	a.AccessToken = t.access
+	if t.refresh != "" {
+		a.RefreshToken = t.refresh
 	}
-	return c.DevToken.Valid()
+	if t.domain != "" {
+		a.Domain = t.domain
+	}
+	if t.expiresAt > 0 {
+		a.ExpiresAt = t.expiresAt
+	}
+}
+
+func (c *Client) renewedToken(key string) (renewedToken, bool) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	t, ok := c.renewed[key]
+	if !ok || time.Since(t.at) >= renewedKeep {
+		if ok {
+			delete(c.renewed, key)
+		}
+		return renewedToken{}, false
+	}
+	return t, true
+}
+
+func (c *Client) rememberRenewed(old string, a *auth.Auth) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	if c.renewed == nil {
+		c.renewed = map[string]renewedToken{}
+	}
+	t := renewedToken{access: a.AccessToken, refresh: a.RefreshToken, domain: a.Domain, expiresAt: a.ExpiresAt, at: time.Now()}
+	c.renewed[old] = t
+	if a.RefreshToken != "" {
+		c.renewed[a.RefreshToken] = t
+	}
+	for len(c.renewed) > 64 {
+		for k := range c.renewed {
+			delete(c.renewed, k)
+			break
+		}
+	}
+}
+
+func (c *Client) refusedToken(key string) (refusedToken, bool) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	r, ok := c.refused[key]
+	return r, ok
+}
+
+func (c *Client) rememberRefused(key string, err error) {
+	body := "session dead"
+	var ue *Error
+	if errors.As(err, &ue) {
+		body = truncate(ue.Msg, 160)
+	}
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	if c.refused == nil {
+		c.refused = map[string]refusedToken{}
+	}
+	c.refused[key] = refusedToken{status: http.StatusUnauthorized, body: body, at: time.Now()}
+	for len(c.refused) > 64 {
+		for k := range c.refused {
+			delete(c.refused, k)
+			break
+		}
+	}
 }
 
 // ChatStream 发 chat 请求并返回原始 SSE body 流（调用方负责 Close）。
 // 非 2xx 时 rc 为 nil、body 为上游响应体（供调用方 Classify(status, string(body))）、err 为 nil；
 // 只有传输层失败才返回 err。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
-	// 缺 device_token（或已过期）时默认不发请求，返回渠道级可降级错误（走降级链
-	// 换备胎，而不是 502 透传），不罚号不冷却。与 workbuddyai 行为一致。
-	// token 渠道级唯一真源（DevToken）；闸门可关（急停/回退旧行为）：关闸后无
-	// token 照发，有 token 仍带（不因关闸丢弃有效 token）。
-	tok, _ := c.channelDeviceToken()
-	if tok == "" && !c.DeviceTokenGateDisabled {
-		return nil, 0, nil, &provider.Error{Kind: provider.ErrChannelUnavailable, Status: 0, Msg: "missing X-Device-Token; push a channel device token first"}
-	}
+	rc, status, respBody, _, err = c.ChatStreamAuth(a, body)
+	return rc, status, respBody, err
+}
+
+// ChatStreamAuth 与 ChatStream 相同，额外返回上游响应头。
+// 聊天路径据此看 401 的 WWW-Authenticate: invalid_token —— 裸 401 是前台
+// 拒绝，不是登录态失效（magpie 0.2.92 实测）。其他渠道不实现这个可选接口。
+func (c *Client) ChatStreamAuth(a *auth.Auth, body []byte) (io.ReadCloser, int, []byte, http.Header, error) {
 	url := c.chatBase(a) + "/v2/chat/completions"
 	// prepared：脱敏后的最终请求体（ChatStream 级保留一份，ErrContentBlocked 时
 	// 供 diag 落盘——落的是发往上游的真实字节，不是调用方原始 body）。
 	prepared := PrepareBody(body)
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(prepared))
+	// 官方桌面 CLI 的 chat body 走 gzip（magpie gzipped() 同口径）；不带这个
+	// 头是与真实客户端最明显的形态差之一。
+	wire, gz := gzipBody(prepared)
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(wire))
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, 0, nil, nil, err
+	}
+	if gz {
+		req.Header.Set("Content-Encoding", "gzip")
 	}
 	conv, turn := conversationAnchors(body)
 	ChatHeaders(req, a, conv, turn)
-	// 用闸门那一刻取到的 tok 固定头部，避免“过闸门后又恰好过期导致漏发头”（TOCTOU）。
-	if tok != "" {
-		req.Header.Set("X-Device-Token", tok)
-	}
 	req, cancel := idle.WithCancel(req)
 	hc := c.HTTP
 	if c.StreamHTTP != nil {
@@ -373,25 +489,41 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 	if err != nil {
 		cancel()
 		log.Printf("chat_stream uid=%s: transport error: %v", a.UID, err)
-		return nil, 0, nil, err
+		return nil, 0, nil, nil, err
 	}
 	if resp.StatusCode >= 400 {
 		cancel()
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		kind := Classify(resp.StatusCode, string(raw))
-		log.Printf("chat_stream uid=%s: upstream %d %s body=%s",
-			a.UID, resp.StatusCode, kind, truncate(string(raw), 200))
+		log.Printf("chat_stream uid=%s: upstream %d %s challenge=%q body=%s",
+			a.UID, resp.StatusCode, kind, truncate(resp.Header.Get("Www-Authenticate"), 120), truncate(string(raw), 200))
 		// diag：渠道指纹拦截时落盘 prepared body（零 token 口径：body 不含凭据头），
 		// 供 scripts/bisect-blocked.py 分层重放定位。仅 ErrContentBlocked，正常请求零 IO。
 		if kind == ErrContentBlocked {
 			log.Printf("[diag] content_blocked system_head=%q", sanitize.SystemHead(prepared, 120))
 			DumpBlocked(prepared)
 		}
-		return nil, resp.StatusCode, raw, nil
+		return nil, resp.StatusCode, raw, resp.Header, nil
 	}
 	// 成功分支：cancel 所有权交给 idle.Monitor（其 Close 会 cancel；静默超时也会 cancel）。
-	return idle.Monitor(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
+	return idle.Monitor(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, resp.Header, nil
+}
+
+// gzipBody 压缩 chat 请求体；空体或压缩失败时保持原样。
+func gzipBody(src []byte) ([]byte, bool) {
+	if len(src) == 0 {
+		return src, false
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(src); err != nil {
+		return src, false
+	}
+	if err := zw.Close(); err != nil {
+		return src, false
+	}
+	return buf.Bytes(), true
 }
 
 // ModelInfo 动态模型信息（含 maxInputTokens/maxOutputTokens）。
@@ -433,12 +565,7 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
-	req.Header.Set("Accept", "application/json")
-	origin := originRefererFor(a)
-	req.Header.Set("Origin", origin)
-	req.Header.Set("Referer", origin+"/")
-	req.Header.Set("User-Agent", clientUA)
+	ModelHeaders(req, a)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, err
@@ -701,7 +828,7 @@ func (c *Client) DailyCheckinGrant(a *auth.Auth) (granted int64, err error) {
 	if err != nil {
 		return 0, err
 	}
-	BillingHeaders(req, a)
+	CheckinHeaders(req, a)
 	data, err := c.doJSONBilling(req)
 	if err != nil {
 		log.Printf("workbuddy checkin failed uid=%s err=%v", a.UID, err)
@@ -749,13 +876,7 @@ func (c *Client) FetchModelPricing(a *auth.Auth) ([]provider.ModelPricing, error
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
-	req.Header.Set("Accept", "application/json")
-	origin := originRefererFor(a)
-	req.Header.Set("Origin", origin)
-	req.Header.Set("Referer", origin+"/")
-	req.Header.Set("User-Agent", clientUA)
-	req.Header.Set("X-User-Id", a.UID)
+	ModelHeaders(req, a)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, err
